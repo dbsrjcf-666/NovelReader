@@ -1,0 +1,138 @@
+# NovelReader
+
+一个 Windows 桌面小说阅读器（PySide6 / Qt6），单文件实现：支持 TXT / EPUB 本地阅读，内置多个网络书源，可搜索、聚合并下载整本小说到本地书架。
+
+![splash](splash.png)
+
+## 功能特色
+
+**阅读**
+- TXT（自动编码识别，可手动指定 UTF-8 / GBK / Big5 / UTF-16 等）与 EPUB
+- 大文件分段渲染（百万字级 TXT 不卡顿、内存占用低）
+- 字号 / 字体 / 行距 / 段距 / 首行缩进 / 页边距 / 主题（日间、夜间、护眼）/ 文字亮度 / 背景纯度可调
+- 阅读进度按字符位置记忆，换字体重开不丢进度
+- 书签、书内查找、最近阅读、阅读记忆（下次启动自动回到上次的书和位置）
+
+**书架**
+- 文件夹即书架，自动解析文件名里的书名 / 作者并生成封面缓存
+- 支持分类管理、拖拽排序、书籍详情页、双击继续阅读
+
+**网络搜书**
+- 内置 10 个书源，支持单书源搜索与 **“全部书源（聚合）”** 并发搜索：结果按书名 + 作者合并去重，显示各书源耗时 / 失败原因
+- 书源镜像域名自动匹配：主域名失败自动换镜像并记住可用的域名，站点换域名不必等发版
+- 书源配置外置在 `%APPDATA%\MinimalReader\sources.json`，可改域名、加镜像、停用书源
+- 整本下载：逐章抓取、断点续传、多任务队列、失败章节重试、未完成下载恢复
+- 内置“检测全部书源”，一键验证每个书源的连通性和解析
+
+**桌面体验**
+- 无边框窗口、置顶、自由缩放、托盘式悬浮工具栏 / 进度栏
+- 老板键：`Ctrl+Shift+H` 全局隐藏 / 显示；纯净模式：`Ctrl+Shift+J` 只留正文
+- “隐身”开关：鼠标移出窗口自动隐藏，移回原区域自动恢复
+- 命令面板（`Ctrl+K`）、窗口标题可伪装为文档名
+- 单实例运行、异常自动落盘日志（`%APPDATA%\MinimalReader\logs`）、首次启动引导
+
+## 直接使用
+
+从 [Releases](../../releases) 下载 `NovelReader-Portable.exe`（单文件便携版，双击即用，无需安装 Python）。
+也可以自行打包：onedir 版本（`dist\NovelReader\NovelReader.exe`）启动更快，`NovelReader-Portable.exe` 方便单文件分发。
+
+## 从源码运行
+
+需要 Windows + Python 3.10 及以上。
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe .\online_reader.pyw
+```
+
+> `keyboard`（全局快捷键）必须安装在运行本程序的解释器里；没装也能用，只是全局快捷键不可用。
+
+## 打包成 exe
+
+```powershell
+.\build_exe.bat
+```
+
+产物：
+
+| 路径 | 说明 |
+|---|---|
+| `dist\NovelReader\NovelReader.exe` | 推荐：onedir，启动快（约 2 秒），目录整体分发 |
+| `dist\NovelReader-Portable.exe` | 单文件便携版（每次启动需解压，约 3 秒） |
+
+构建配置见 `NovelReader.spec` / `NovelReader-Portable.spec` / `NovelReader.manifest`（DPI 感知声明）与 `splash.png`（启动闪屏）。
+
+## 书源配置
+
+首次启动会在 `%APPDATA%\MinimalReader\sources.json` 生成模板，也可以在「设置 → 书源 → 书源配置」里直接打开：
+
+```json
+{
+  "bqg9": {
+    "name": "笔趣阁（内置）",
+    "enabled": true,
+    "homes": ["https://www.bqg9.xyz"],
+    "mobile": "https://m.bqg9.xyz"
+  },
+  "banshanren": {
+    "enabled": true,
+    "homes": ["https://www.banshanren.app/", "https://www.banshanren2.com"]
+  }
+}
+```
+
+- `homes`：候选域名，**第一项为主域名**，其余为镜像备选；主域名连不上时自动切换镜像并记住可用的那个；
+- `bqg9` 用 `mobile` 指定移动版域名；`banshanren` 的 `homes` 第一项是“回家的路”，其余是阅读站候选；
+- `enabled: false` 停用该书源（不参与聚合搜索与批量检测）；
+- 改完保存后重启阅读器生效。
+
+默认书源：笔趣阁、搬山人小说网、天空书屋、知轩藏书、80小说网、云轩阁小说网、奇书网、宝书网、书库小说、天天小说库。
+
+## 快捷键
+
+| 快捷键 | 功能 |
+|---|---|
+| `Ctrl+O` | 打开文件 |
+| `Ctrl+K` | 命令面板 |
+| `Ctrl+F` / `F3` | 搜索 / 查找下一个 |
+| `Ctrl+B` | 添加书签 |
+| `Ctrl+,` | 阅读设置 |
+| `F11` | 全屏切换 |
+| `Esc` | 关面板 / 关搜索 / 退全屏 / 退出纯净模式 |
+| `Ctrl+Shift+H` | 全局：隐藏 / 显示窗口 |
+| `Ctrl+Shift+J` | 全局：切换纯净模式 |
+
+## 数据与配置位置
+
+| 内容 | 位置 |
+|---|---|
+| 设置项（字体、主题、书源、进度等） | 注册表 `HKCU\Software\MinimalReader\NovelReader` |
+| 缓存、封面、日志、书源配置 | `%APPDATA%\MinimalReader` |
+| 默认书架 / 下载目录 | `文档\NovelReader`（可在设置里修改） |
+
+## 目录结构
+
+```
+online_reader.pyw          主程序（单文件，含界面 / 阅读器 / 书源 / 下载器）
+NovelReader.spec           PyInstaller 配置：onedir（推荐）
+NovelReader-Portable.spec  PyInstaller 配置：onefile（便携版）
+NovelReader.manifest       Windows 清单：PerMonitorV2 DPI 感知 + 长路径
+build_exe.bat              一键打包两个版本
+app_icon.ico / splash.png  图标与启动闪屏
+requirements.txt           依赖
+novel_reader.pyw           早期版本（历史存档，不参与构建）
+new-novel_reader.pyw       早期版本（历史存档，不参与构建）
+_probe.py / _probe_home.py 开发期书源探测脚本
+```
+
+## 免责声明
+
+- 本项目仅是一个阅读器工具，不存储、不托管任何小说内容。
+- 内置网络书源均来自公开的第三方网站，内容版权归原网站及作者所有；程序只做页面解析与下载，请勿用于商业用途，并请支持正版阅读。
+- 第三方站点可能改版、限流或失效，可通过 `sources.json` 自行调整域名，或使用「设置 → 检测全部书源」排查。
+- 使用本软件产生的任何后果由使用者自行承担。
+
+## License
+
+[MIT](LICENSE)

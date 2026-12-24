@@ -1,0 +1,21 @@
+# Python / 虚拟环境
+.venv/
+__pycache__/
+*.py[cod]
+
+# PyInstaller 打包产物（exe 放 Releases，不进仓库）
+build/
+dist/
+NovelReader.old.exe
+NovelReader-Portable.old.exe
+
+# IDE
+.idea/
+.vscode/
+
+# 调试时保存的第三方网页快照（含站点页面，不适合进公开仓库）
+_probe/
+
+# 运行产物
+*.log
+_t*.py

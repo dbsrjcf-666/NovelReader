@@ -1,0 +1,12 @@
+# 必装：界面与阅读器本体
+PySide6
+
+# 可选：全局快捷键（Ctrl+Shift+H 老板键 / Ctrl+Shift+J 纯净模式）
+# 注意：必须装到“运行本程序的那个解释器”里。项目 .venv 不继承全局
+# site-packages，装在系统 Python 里的 keyboard 在这里看不到。
+keyboard
+
+# 可选：网络书源下载提速（未装会自动回退到 urllib / 单连接）
+requests
+httpx[http2]
+brotli
