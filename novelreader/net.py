@@ -1,0 +1,399 @@
+"""网络抓取：限速、页面缓存、编码识别、HTTP 请求与更新检查。"""
+
+import codecs
+import http.cookiejar
+import json
+import re
+import socket
+import ssl
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+try:
+    import requests as _requests
+except Exception:
+    _requests = None
+from . import APP_VERSION, UPDATE_API_URL, UPDATE_RELEASES_URL
+
+# ---- 以下代码从原单文件 online_reader.pyw 按功能拆分而来 ----
+HTTP_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+           "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+
+REQUEST_INTERVAL = 0.35  # 同一域名两次请求的初始间隔（秒），避免被站点限流
+
+MIN_REQUEST_INTERVAL = 0.22  # 连续成功后允许的下限
+
+MAX_REQUEST_INTERVAL = 2.5  # 连续失败后的上限
+
+FETCH_TIMEOUT = 25
+
+FETCH_RETRIES = 2
+
+CACHE_TTL = 300  # 页面缓存（秒），同一本书重复下载/翻页时省请求
+
+_net_lock = threading.Lock()
+
+_host_last_time = {}
+
+_host_locks = {}
+
+_host_interval = {}
+
+_response_cache = {}
+
+_response_cache_lock = threading.Lock()
+
+_RESPONSE_CACHE_MAX_CHARS = 6000000  # 页面缓存总量上限（字符），整本下载时不至于吃光内存
+
+# 默认校验 HTTPS 证书；个别证书有问题的站点可在设置里显式放宽
+_INSECURE_SSL = False
+
+def set_insecure_ssl(flag):
+    global _INSECURE_SSL
+    _INSECURE_SSL = bool(flag)
+
+def _prefer_ipv4_dns():
+    """让 DNS 解析结果里的 IPv4 排在 IPv6 前面（IPv6 仍保留做兜底）。
+
+    requests / urllib / httpx 都按 getaddrinfo 返回顺序建连接；本机到部分
+    Cloudflare 站点（如天空书屋）的 IPv6 线路直接 RST，而 IPv4 完全正常，
+    按原顺序尝试就会整站报“连接被重置”。在函数的返回结果里把 AF_INET
+    排到最前即可统一解决，且不会丢掉纯 IPv6 的站点。
+    """
+    orig = socket.getaddrinfo
+    if getattr(orig, "_nr_ipv4_first", False):
+        return
+
+    def ipv4_first(*args, **kwargs):
+        res = orig(*args, **kwargs)
+        try:
+            v4 = [r for r in res if r[0] == socket.AF_INET]
+            other = [r for r in res if r[0] != socket.AF_INET]
+            if v4 and other:
+                return v4 + other
+        except Exception:
+            pass
+        return res
+
+    ipv4_first._nr_ipv4_first = True
+    socket.getaddrinfo = ipv4_first
+
+_prefer_ipv4_dns()
+
+def _cache_get(url, ttl):
+    """读取页面缓存；过期或不存在返回 None。加锁避免并发遍历/写入冲突。"""
+    with _response_cache_lock:
+        cached = _response_cache.get(url)
+        if cached and time.time() - cached[0] < ttl:
+            return cached[1]
+    return None
+
+def _cache_put(url, text):
+    """写入页面缓存，并按“最久未用 + 总字符数”淘汰，避免只限条数时占满内存。"""
+    with _response_cache_lock:
+        _response_cache[url] = (time.time(), text)
+        total = 0
+        for _ts, cached_text in _response_cache.values():
+            total += len(cached_text)
+        while total > _RESPONSE_CACHE_MAX_CHARS and len(_response_cache) > 1:
+            oldest = min(_response_cache.items(), key=lambda kv: kv[1][0])
+            total -= len(oldest[1][1])
+            _response_cache.pop(oldest[0], None)
+
+class SourceError(Exception):
+    """书源抓取/解析失败的统一异常。"""
+
+def _throttle(host):
+    """同一域名限制请求的“起始频率”，但按站点表现自适应。
+
+    连续成功时逐步缩短间隔；超时/503/429 等失败后拉长，避免加线程后
+    把站点打挂。锁只在排队时持有，网络 IO 在锁外进行。
+    """
+    with _net_lock:
+        lock = _host_locks.get(host)
+        if lock is None:
+            lock = _host_locks[host] = threading.Lock()
+        interval = _host_interval.get(host, REQUEST_INTERVAL)
+    with lock:
+        now = time.time()
+        wait = interval - (now - _host_last_time.get(host, 0.0))
+        if wait > 0:
+            time.sleep(wait)
+        _host_last_time[host] = time.time()
+
+def _note_host_result(host, ok):
+    with _net_lock:
+        current = _host_interval.get(host, REQUEST_INTERVAL)
+        if ok:
+            current = max(MIN_REQUEST_INTERVAL, current * 0.92)
+        else:
+            current = min(MAX_REQUEST_INTERVAL, current * 1.45 + 0.08)
+        _host_interval[host] = current
+
+def _detect_encoding(raw, fallback="utf-8"):
+    """从 <meta> / 响应头里的 charset 判断编码，兼容 GBK 系站点。
+
+    gb2312/gbk 一律按 gb18030 解码（超集，不会丢字）；站点偶尔会写错的
+    charset 名（x-user-defined 之类）先在 codecs 里校验，不认识就回退默认，
+    避免 raw.decode() 抛 LookupError 把整次抓取判为失败。
+    """
+    head = raw[:4096]
+    m = re.search(rb'charset\s*=\s*["\']?\s*([A-Za-z0-9_\-]+)', head, re.I)
+    if not m:
+        return fallback
+    name = m.group(1).decode("ascii", "ignore").strip().lower()
+    if name in ("gb2312", "gbk", "gb18030", "x-gbk", "gb_2312-80"):
+        return "gb18030"
+    if name in ("utf8", "utf-8"):
+        return "utf-8"
+    try:
+        codecs.lookup(name)
+    except LookupError:
+        return fallback
+    return name
+
+_HTTP_SESSION_LOCAL = threading.local()
+
+_HTTP_COOKIE_LOCAL = threading.local()
+
+def _http_session():
+    """每个抓取线程一个 requests Session，复用 TCP/TLS 连接（章节页提速）。"""
+    if _requests is None:
+        return None
+    session = getattr(_HTTP_SESSION_LOCAL, "session", None)
+    if session is None:
+        session = _requests.Session()
+        session.headers.clear()  # 保持与原 urllib 请求一致的最小请求头
+        _HTTP_SESSION_LOCAL.session = session
+    return session
+
+def _urllib_opener():
+    """urllib 兜底路径同样保留 Cookie。
+
+    部分站点（奇书网）首次访问先返回 403/JS 挑战页并下发 Cookie，
+    带着 Cookie 再请求一次才给正文；没有 Cookie 罐时下载会一直失败。
+    """
+    opener = getattr(_HTTP_COOKIE_LOCAL, "opener", None)
+    if (opener is None
+            or getattr(_HTTP_COOKIE_LOCAL, "opener_insecure", None) != _INSECURE_SSL):
+        ctx = (ssl._create_unverified_context() if _INSECURE_SSL
+               else ssl.create_default_context())
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+            urllib.request.HTTPSHandler(context=ctx))
+        _HTTP_COOKIE_LOCAL.opener = opener
+        _HTTP_COOKIE_LOCAL.opener_insecure = _INSECURE_SSL
+    return opener
+
+def _fetch_bytes_requests(url, headers, timeout, method="GET", data=None):
+    session = _http_session()
+    if session is None:
+        return None
+    resp = session.request(method, url, headers=headers, data=data,
+                           timeout=(min(10, timeout), timeout),
+                           stream=True, allow_redirects=True,
+                           verify=not _INSECURE_SSL)
+    try:
+        if resp.status_code >= 400:
+            raise SourceError("HTTP %s %s" % (resp.status_code, resp.reason or ""))
+        deadline = time.monotonic() + timeout
+        chunks = []
+        for chunk in resp.iter_content(65536):
+            if time.monotonic() > deadline:
+                raise TimeoutError("读取超时（%d 秒）" % timeout)
+            if chunk:
+                chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        resp.close()
+
+def _fetch_bytes_urllib(url, headers, timeout, method="GET", data=None):
+    """原来的 urllib 实现：用独立线程兜底，防止站点慢慢吐字节卡死。
+
+    注意 opener 必须在调用线程创建再交给子线程：Cookie 罐是线程局部的，
+    在子线程里创建会导致每次请求都丢掉上一页下发的 Cookie。
+    """
+    req = urllib.request.Request(url, headers=headers, data=data, method=method)
+    opener = _urllib_opener()
+    box = {}
+
+    def fetch():
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                deadline = time.monotonic() + timeout
+                chunks = []
+                while True:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("读取超时（%d 秒）" % timeout)
+                    chunk = (resp.read1(65536) if hasattr(resp, "read1")
+                             else resp.read(65536))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                box["raw"] = b"".join(chunks)
+        except Exception as e:
+            box["err"] = e
+
+    th = threading.Thread(target=fetch, daemon=True)
+    th.start()
+    th.join(timeout + 2)
+    if th.is_alive():
+        raise TimeoutError("请求超时（%d 秒）" % timeout)
+    if "err" in box:
+        raise box["err"]
+    return box["raw"]
+
+def _ssl_failure_hint(err):
+    """证书校验失败时提示一次设置入口，避免用户只看到 SourceError。"""
+    if _INSECURE_SSL:
+        return ""
+    text = str(err).lower()
+    if ("certificate_verify_failed" in text
+            or "certificate verify failed" in text
+            or "self-signed certificate" in text
+            or "self signed certificate" in text
+            or "hostname mismatch" in text
+            or "certificate is not yet valid" in text
+            or "certificate has expired" in text):
+        return "（HTTPS 证书校验失败；如确认站点可信，可在 设置 → 忽略 HTTPS 证书错误 中开启）"
+    return ""
+
+def http_get(url, source=None, encoding=None, use_cache=True, ttl=CACHE_TTL,
+             retries=None, timeout=None):
+    """抓取页面并解码为文本。失败抛 SourceError（含原因，便于界面提示）。"""
+    if use_cache:
+        cached = _cache_get(url, ttl)
+        if cached is not None:
+            return cached
+
+    # 注意：部分站点（如天空书屋的 CDN）遇到 Accept-Language 会直接 503，
+    # 所以这里只保留最小必要请求头，Referer 由各书源按需提供。
+    headers = {"User-Agent": HTTP_UA}
+    referer = getattr(source, "referer", None) if source is not None else None
+    if referer:
+        headers["Referer"] = referer
+    extra = getattr(source, "extra_headers", None) if source is not None else None
+    if extra:
+        headers.update(extra)
+    last_err = None
+    total_tries = (FETCH_RETRIES if retries is None else retries) + 1
+    wait_timeout = (timeout
+                    or (getattr(source, "timeout", None) if source is not None else None)
+                    or FETCH_TIMEOUT)
+    for attempt in range(total_tries):
+        try:
+            _throttle(urllib.parse.urlparse(url).netloc)
+            raw = None
+            if _requests is not None:
+                try:
+                    raw = _fetch_bytes_requests(url, headers, wait_timeout)
+                except Exception:
+                    raw = None  # 兼容个别拒绝 requests 默认头的站点，退回 urllib
+            if raw is None:
+                raw = _fetch_bytes_urllib(url, headers, wait_timeout)
+            enc = encoding or (getattr(source, "encoding", None) if source else None) \
+                  or _detect_encoding(raw)
+            text = raw.decode(enc, errors="ignore")
+            if use_cache:
+                _cache_put(url, text)
+            _note_host_result(urllib.parse.urlparse(url).netloc, True)
+            return text
+        except Exception as e:
+            last_err = e
+            _note_host_result(urllib.parse.urlparse(url).netloc, False)
+            if attempt < total_tries - 1:
+                time.sleep(1.0 + attempt * 0.8)
+    raise SourceError("请求失败：%s（%s）%s" % (
+        urllib.parse.urlparse(url).netloc, last_err, _ssl_failure_hint(last_err)))
+
+def http_get_json(url, source=None):
+    text = http_get(url, source=source, use_cache=False)
+    try:
+        return json.loads(text)
+    except Exception as e:
+        raise SourceError("接口返回的不是合法 JSON：%s" % e)
+
+def parse_version(text):
+    """把 'v1.2.3' 之类的版本号转成可比较的元组；解析不出数字时返回 ()。"""
+    nums = re.findall(r"\d+", str(text or ""))
+    return tuple(int(x) for x in nums[:4]) if nums else ()
+
+def check_for_update(timeout=8):
+    """查询 GitHub 最新 Release。
+
+    返回 dict(version, name, notes, url, assets) 表示有新版本；返回 None 表示已是最新；
+    网络或返回异常抛 SourceError。
+    """
+    try:
+        raw = http_get(UPDATE_API_URL, use_cache=False, retries=0, timeout=timeout)
+    except Exception as e:
+        raise SourceError("检查更新失败：%s" % e)
+    try:
+        data = json.loads(raw)
+    except Exception as e:
+        raise SourceError("检查更新失败：返回内容不是合法 JSON（%s）" % e)
+    if not isinstance(data, dict):
+        raise SourceError("检查更新失败：返回格式异常")
+    tag = str(data.get("tag_name") or data.get("name") or "").strip()
+    latest = parse_version(tag)
+    if not latest or latest <= parse_version(APP_VERSION):
+        return None
+    assets = []
+    for a in data.get("assets") or []:
+        if isinstance(a, dict) and a.get("browser_download_url"):
+            assets.append({"name": str(a.get("name") or ""),
+                           "url": str(a.get("browser_download_url") or ""),
+                           "size": int(a.get("size") or 0)})
+    return {
+        "version": tag,
+        "name": str(data.get("name") or tag),
+        "notes": str(data.get("body") or "").strip(),
+        "url": str(data.get("html_url") or UPDATE_RELEASES_URL),
+        "assets": assets,
+    }
+
+def http_post_text(url, form, source=None, encoding=None, timeout=None,
+                   form_encoding="utf-8"):
+    """POST 表单并解码为文本；供只接受 POST 搜索的书源使用。
+
+    form_encoding 用于表单值本身的字符集（GBK 站点必须用 gbk 编码表单，
+    否则服务端按 GBK 解码会得到乱码关键词）；encoding 仍只负责响应解码。
+    """
+    headers = {"User-Agent": HTTP_UA,
+               "Content-Type": "application/x-www-form-urlencoded"}
+    referer = getattr(source, "referer", None) if source is not None else None
+    if referer:
+        headers["Referer"] = referer
+    extra = getattr(source, "extra_headers", None) if source is not None else None
+    if extra:
+        headers.update(extra)
+    body = urllib.parse.urlencode(
+        form, encoding=form_encoding, errors="ignore").encode("ascii")
+    wait_timeout = timeout or getattr(source, "timeout", None) or FETCH_TIMEOUT
+    host = urllib.parse.urlparse(url).netloc
+    last_err = None
+    for attempt in range(3):
+        try:
+            _throttle(host)
+            raw = None
+            if _requests is not None:
+                try:
+                    raw = _fetch_bytes_requests(
+                        url, headers, wait_timeout, method="POST", data=body)
+                except Exception:
+                    raw = None
+            if raw is None:
+                raw = _fetch_bytes_urllib(
+                    url, headers, wait_timeout, method="POST", data=body)
+            enc = encoding or (getattr(source, "encoding", None) if source else None) \
+                  or _detect_encoding(raw)
+            _note_host_result(host, True)
+            return raw.decode(enc, errors="ignore")
+        except Exception as e:
+            last_err = e
+            _note_host_result(host, False)
+            if attempt < 2:
+                time.sleep(1.0 + attempt * 0.8)
+    raise SourceError("搜索请求失败：%s%s" % (last_err, _ssl_failure_hint(last_err)))

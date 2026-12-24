@@ -5,7 +5,8 @@
 
 a = Analysis(
     ['online_reader.pyw'],
-    pathex=[],
+    # pathex 让 PyInstaller 能找到 novelreader 包
+    pathex=['.'],
     binaries=[],
     datas=[('app_icon.ico', '.'), ('splash.png', '.')],
     hiddenimports=['keyboard._winkeyboard', 'brotli', 'h2'],

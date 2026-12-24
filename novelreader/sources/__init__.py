@@ -1,0 +1,286 @@
+"""书源注册表、sources.json 配置与镜像域名自动匹配。"""
+
+import json
+import os
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+from ..logs import log_note
+from ..paths import _app_data_dir
+from ..settings import SETTINGS
+from .banshanren import BanshanrenSource
+from .baoshubook import BaoshubookSource
+from .bqg9 import Bqg9Source
+from .qishuxia import QishuxiaSource
+from .sjshuku import SjshukuSource
+from .tkshuw import TkshuwSource
+from .ttnovels import TtnovelsSource
+from .txt80 import Txt80Source
+from .yunxuange import YunxuangeSource
+from .zxcs import ZxcsSource
+
+# ---- 以下代码从原单文件 online_reader.pyw 按功能拆分而来 ----
+BOOK_SOURCES = {s.key: s for s in
+                (Bqg9Source(), BanshanrenSource(), TkshuwSource(), ZxcsSource(),
+                 Txt80Source(), YunxuangeSource(), QishuxiaSource(),
+                 BaoshubookSource(), SjshukuSource(), TtnovelsSource())}
+
+def get_source(key):
+    return BOOK_SOURCES.get(key) or BOOK_SOURCES["bqg9"]
+
+SOURCE_CONFIG_FILE = "sources.json"
+
+DEFAULT_SOURCE_CONFIG = {
+    "_说明": "书源域名配置。homes：候选域名，第一项为主域名，其余为镜像备选"
+             "（主域名连不上会自动切换并记住可用的那个）；bqg9 的 mobile 为"
+             "移动版域名；banshanren 的 homes 首项是“回家的路”，其余为阅读站候选；"
+             "enabled 设为 false 可停用该书源（不参与聚合搜索/检测）。"
+             "改完保存后重启阅读器生效。",
+    "bqg9": {"name": "笔趣阁（内置）", "enabled": True,
+             "homes": ["https://www.bqg9.xyz"], "mobile": "https://m.bqg9.xyz"},
+    "banshanren": {"name": "搬山人小说网（内置）", "enabled": True,
+                   "homes": ["https://www.banshanren.app/",
+                             "https://www.banshanren.com",
+                             "https://www.banshanren1.com",
+                             "https://www.banshanren2.com",
+                             "https://www.banshanren.cc",
+                             "https://www.banshanren.org"]},
+    "tkshuw": {"name": "天空书屋（内置）", "enabled": True,
+               "homes": ["https://m.tkshuw.com", "https://www.tkshuw.com"]},
+    "zxcs": {"name": "知轩藏书（内置）", "enabled": True,
+             "homes": ["https://zxcs.zip"]},
+    "80txt": {"name": "80小说网（内置）", "enabled": True,
+              "homes": ["https://www.80txt.net"]},
+    "yunxuange": {"name": "云轩阁小说网（内置）", "enabled": True,
+                  "homes": ["https://www.yunxuange.com"]},
+    "qishuxia": {"name": "奇书网（内置）", "enabled": True,
+                 "homes": ["https://www.qishuxia.com"]},
+    "baoshubook": {"name": "宝书网（内置）", "enabled": True,
+                   "homes": ["https://www.baoshubook.com", "https://baoshubook.com"]},
+    "sjshuku": {"name": "书库小说（内置）", "enabled": True,
+                "homes": ["http://www.sjshuku.com"]},
+    "ttnovels": {"name": "天天小说库（内置）", "enabled": True,
+                 "homes": ["https://www.ttnovels.com", "https://ttnovels.com"]},
+}
+
+def source_short_name(src):
+    """短名称：去掉“（内置）”，用于聚合搜索列表、状态栏等窄位置。"""
+    name = re.sub(r"[（(]内置[）)]", "", getattr(src, "name", "") or "").strip()
+    return name or getattr(src, "key", "")
+
+def source_config_path():
+    return os.path.join(_app_data_dir(), SOURCE_CONFIG_FILE)
+
+def _clean_home_url(url):
+    try:
+        url = str(url).strip()
+        p = urllib.parse.urlparse(url)
+        if p.scheme not in ("http", "https") or not p.netloc:
+            return ""
+        return url
+    except Exception:
+        return ""
+
+def _base_host(url):
+    try:
+        h = (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:
+        return ""
+    return h[4:] if h.startswith("www.") else h
+
+def _same_base(a, b):
+    """两个地址是否指向同一个站点（忽略末尾斜杠/协议/是否带 www）。"""
+    ha, hb = _base_host(a), _base_host(b)
+    return bool(ha) and ha == hb
+
+def _dedupe_homes(homes):
+    out, seen = [], set()
+    for h in homes or ():
+        h = _clean_home_url(h)
+        if not h:
+            continue
+        key = (urllib.parse.urlparse(h).scheme, _base_host(h))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(h)
+    return out
+
+def save_source_config_template(data=None):
+    """把默认书源配置写到 %APPDATA%\\MinimalReader\\sources.json 供用户编辑。"""
+    path = source_config_path()
+    if os.path.isfile(path):
+        return path
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data if data is not None else DEFAULT_SOURCE_CONFIG,
+                      f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except OSError as e:
+        log_note("写入 sources.json 失败：%s" % e)
+    return path
+
+def load_source_config(write_template=True):
+    """内置默认值 + 用户 sources.json 覆盖（按书源合并，字段级覆盖）。"""
+    data = json.loads(json.dumps(DEFAULT_SOURCE_CONFIG))
+    path = source_config_path()
+    user = None
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                loaded = json.load(f)
+            user = loaded if isinstance(loaded, dict) else None
+            if user is None:
+                log_note("sources.json 顶层不是对象，忽略用户配置")
+        except Exception as e:
+            log_note("sources.json 解析失败，继续用内置配置：%s" % e)
+    if isinstance(user, dict):
+        for key, item in user.items():
+            if key.startswith("_") or key not in data or not isinstance(item, dict):
+                continue
+            merged = data[key]
+            if isinstance(item.get("name"), str) and item["name"].strip():
+                merged["name"] = item["name"].strip()
+            if isinstance(item.get("enabled"), bool):
+                merged["enabled"] = item["enabled"]
+            if isinstance(item.get("homes"), list):
+                homes = _dedupe_homes(item.get("homes"))
+                if homes:
+                    merged["homes"] = homes
+            if isinstance(item.get("mobile"), str) and _clean_home_url(item["mobile"]):
+                merged["mobile"] = item["mobile"].strip()
+    elif write_template:
+        save_source_config_template(DEFAULT_SOURCE_CONFIG)
+    return data
+
+def set_source_home(src, new_home):
+    """切换书源主域名，同时同步 referer / mobile / alt_home 等周边地址。"""
+    old = getattr(src, "home", "") or ""
+    src.home = new_home
+    oh, nh = _base_host(old), _base_host(new_home)
+    if not oh or not nh or oh == nh:
+        return
+    try:
+        ref = getattr(src, "referer", None)
+        if ref and _base_host(ref) == oh:
+            rp = urllib.parse.urlparse(ref)
+            np = urllib.parse.urlparse(new_home)
+            src.referer = urllib.parse.urlunparse(rp._replace(netloc=np.netloc))
+    except Exception:
+        pass
+    try:
+        mob = getattr(src, "mobile", None)
+        if mob:
+            mp = urllib.parse.urlparse(mob)
+            mh = (mp.hostname or "").lower()
+            stem_old = oh[4:] if oh.startswith("www.") else oh
+            stem_new = nh[4:] if nh.startswith("www.") else nh
+            if mh in ("m." + stem_old, stem_old):
+                new_mh = ("m." + stem_new) if mh.startswith("m.") else stem_new
+                src.mobile = urllib.parse.urlunparse(mp._replace(netloc=new_mh))
+    except Exception:
+        pass
+    try:
+        alt = getattr(src, "alt_home", None)
+        if alt and _base_host(alt) == nh:
+            src.alt_home = old
+    except Exception:
+        pass
+
+def _source_home_candidates(src):
+    homes = [getattr(src, "home", "")]
+    homes.extend(getattr(src, "mirror_homes", ()) or ())
+    return _dedupe_homes(homes)
+
+def apply_source_config(cfg=None):
+    """把 sources.json 应用到书源实例：启停、名称、候选域名 + 上次可用的镜像。"""
+    cfg = cfg if isinstance(cfg, dict) else load_source_config()
+    for key, src in BOOK_SOURCES.items():
+        item = cfg.get(key)
+        if not isinstance(item, dict):
+            continue
+        src.enabled = bool(item.get("enabled", True))
+        name = item.get("name")
+        if isinstance(name, str) and name.strip():
+            src.name = name.strip()
+        homes = _dedupe_homes(item.get("homes"))
+        if not homes:
+            continue
+        if key == "banshanren":
+            # 搬山人自己从“回家的路”解析阅读站，这里只提供候选清单
+            src.home = src.road_url = homes[0]
+            src.alt_homes = tuple(homes[1:])
+            continue
+        primary = homes[0]
+        chosen = primary
+        try:
+            cached = SETTINGS.value("sources/%s/base" % key, "", type=str)
+        except Exception:
+            cached = ""
+        if cached:
+            for h in homes:
+                if _same_base(h, cached):
+                    chosen = h
+                    break
+        src.mirror_homes = tuple(h for h in homes if not _same_base(h, chosen))
+        set_source_home(src, chosen)
+        mob = item.get("mobile")
+        if key == "bqg9" and isinstance(mob, str) and _clean_home_url(mob):
+            if _same_base(primary, chosen):
+                src.mobile = mob
+    return cfg
+
+def _install_mirror_fallback(src):
+    """给书源方法套一层“主域名失败自动换镜像域名重试一次”的逻辑。"""
+    if getattr(src, "_mirror_fallback", False) or getattr(src, "mirror_self_managed", False):
+        return src
+    src._mirror_fallback = True
+    for method_name in ("search", "toc", "chapter_text", "book_info"):
+        orig = getattr(src, method_name, None)
+        if not callable(orig):
+            continue
+
+        def make(method_name, orig):
+            def wrapped(*args, **kwargs):
+                try:
+                    return orig(*args, **kwargs)
+                except Exception as e:
+                    homes = _source_home_candidates(src)
+                    if len(homes) < 2:
+                        raise
+                    log_note("书源 %s.%s 失败（%s），尝试镜像：%s"
+                             % (src.key, method_name, str(e)[:80],
+                                "、".join(homes[1:])))
+                    last = e
+                    for alt in homes[1:]:
+                        set_source_home(src, alt)
+                        try:
+                            result = orig(*args, **kwargs)
+                        except Exception as e2:
+                            last = e2
+                            continue
+                        src.mirror_homes = tuple(
+                            h for h in homes if not _same_base(h, alt))
+                        try:
+                            SETTINGS.setValue("sources/%s/base" % src.key, alt)
+                        except Exception:
+                            pass
+                        log_note("书源 %s 已切换到可用镜像：%s" % (src.key, alt))
+                        return result
+                    set_source_home(src, homes[0])
+                    src.mirror_homes = tuple(homes[1:])
+                    raise last
+            return wrapped
+
+        setattr(src, method_name, make(method_name, orig))
+    return src
+
+for _src in BOOK_SOURCES.values():
+    _install_mirror_fallback(_src)
+
+def enabled_sources():
+    """可用（未在 sources.json 里停用）的书源列表，聚合搜索/批量检测用。"""
+    return [s for s in BOOK_SOURCES.values() if getattr(s, "enabled", True)]

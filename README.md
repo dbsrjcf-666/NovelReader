@@ -1,6 +1,8 @@
 # NovelReader
 
-一个 Windows 桌面小说阅读器（PySide6 / Qt6），单文件实现：支持 TXT / EPUB 本地阅读，内置多个网络书源，可搜索、聚合并下载整本小说到本地书架。
+一个 Windows 桌面小说阅读器（PySide6 / Qt6）：支持 TXT / EPUB 本地阅读，内置多个网络书源，可搜索、聚合并下载整本小说到本地书架。
+
+![CI](https://github.com/dbsrjcf-666/NovelReader/actions/workflows/ci.yml/badge.svg)
 
 ![splash](splash.png)
 
@@ -51,10 +53,11 @@ python -m venv .venv
 
 > `keyboard`（全局快捷键）必须安装在运行本程序的解释器里；没装也能用，只是全局快捷键不可用。
 
-### 运行测试
+### 运行测试与静态检查
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pyflakes novelreader
 .\.venv\Scripts\python.exe -m pytest
 ```
 
@@ -70,7 +73,7 @@ python -m venv .venv
 
 | 路径 | 说明 |
 |---|---|
-| `dist\NovelReader\NovelReader.exe` | 推荐：onedir，启动快（约 2 秒），目录整体分发 |
+| `dist\NovelReader\NovelReader.exe` | 推荐：onedir，启动快（约 1.6 秒），目录整体分发（Release 里打包成 `NovelReader-onedir-win64.zip`） |
 | `dist\NovelReader-Portable.exe` | 单文件便携版（每次启动需解压，约 3 秒） |
 
 构建配置见 `NovelReader.spec` / `NovelReader-Portable.spec` / `NovelReader.manifest`（DPI 感知声明）与 `splash.png`（启动闪屏）。
@@ -119,26 +122,65 @@ python -m venv .venv
 
 | 内容 | 位置 |
 |---|---|
-| 设置项（字体、主题、书源、进度等） | 注册表 `HKCU\Software\MinimalReader\NovelReader` |
+| 设置项（字体、主题、书源、进度等） | `%APPDATA%\MinimalReader\settings.json`（v1.3.0 起；首次启动自动从旧注册表迁移） |
 | 缓存、封面、日志、书源配置 | `%APPDATA%\MinimalReader` |
 | 默认书架 / 下载目录 | `文档\NovelReader`（可在设置里修改） |
 
 ## 目录结构
 
 ```
-online_reader.pyw          主程序（单文件，含界面 / 阅读器 / 书源 / 下载器）
+online_reader.pyw          启动入口：保留“双击 .pyw 时换解释器”的引导，然后调用 novelreader.app
+novelreader/               主程序包
+  __init__.py              版本号、更新地址等常量
+  app.py                   启动流程：单实例锁、设置迁移、主循环
+  paths.py                 应用数据目录 / 默认书架 / 打包资源路径
+  settings.py              设置存储（settings.json）、类型转换、旧注册表迁移
+  logs.py                  异常与运行日志
+  net.py                   网络抓取（限速、缓存、编码识别、HTTP、更新检查）
+  htmlutil.py              HTML 切片与正文清洗
+  models.py                数据对象（BookHit / Book / ChapterRef …）与书源基类
+  sources/                 内置书源 + sources.json 配置与镜像域名自动匹配
+    bqg9.py / banshanren.py / tkshuw.py / zxcs.py / txt80.py
+    yunxuange.py / qishuxia.py / baoshubook.py / sjshuku.py / ttnovels.py
+    filedownload.py        整本文件型书源下载引擎
+  config.py                阅读设置默认值与读写（cfg/*）
+  themes.py                主题配色、亮度/纯净度计算与全局 QSS
+  utils.py                 文件名 / 元数据 / 封面 / 编码等工具
+  book.py                  Book：TXT / EPUB 解析、章节识别与渲染分段
+  threads.py               后台线程（搜索 / 下载 / 探测 / 更新检查）与断点扫描
+  hotkeys.py               全局快捷键（keyboard 可选依赖）
+  ui/
+    main_window.py         主窗口（阅读、隐身、纯净模式、书架联动、更新提示）
+    widgets.py             通用控件（阅读视图、悬浮栏、搜索栏、命令面板等）
+    settings_page.py       设置页
+    shelf_page.py          书架页 + 分类管理
+    detail_page.py         书籍详情页 + 首次运行引导
+    side_panel.py          左侧栏容器
+    net_search.py          网络搜书对话框（搜索 / 聚合 / 下载队列）
 NovelReader.spec           PyInstaller 配置：onedir（推荐）
 NovelReader-Portable.spec  PyInstaller 配置：onefile（便携版）
 NovelReader.manifest       Windows 清单：PerMonitorV2 DPI 感知 + 长路径
 build_exe.bat              一键打包两个版本
 app_icon.ico / splash.png  图标与启动闪屏
 requirements.txt           运行依赖
-requirements-dev.txt       测试依赖（pytest）
+requirements-dev.txt       开发依赖（pytest、pyflakes）
 pytest.ini / tests/        回归测试（离屏 Qt，不联网、不写真实配置）
+.github/workflows/         GitHub Actions：ci.yml（测试）与 release.yml（打标签自动发布）
 novel_reader.pyw           早期版本（历史存档，不参与构建）
 new-novel_reader.pyw       早期版本（历史存档，不参与构建）
 _probe.py / _probe_home.py 开发期书源探测脚本
 ```
+
+## 自动发布新版本
+
+推一个 `v*` 标签即可，GitHub Actions 会自动跑静态检查 + 测试、打包 onedir 与单文件便携版，并创建 Release 上传附件：
+
+```powershell
+git tag -a v1.3.0 -m "NovelReader v1.3.0"
+git push origin v1.3.0
+```
+
+工作流见 `.github/workflows/release.yml`（`ci.yml` 在推 main / PR 时只跑检查与测试）。
 
 ## 免责声明
 

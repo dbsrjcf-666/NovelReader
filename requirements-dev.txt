@@ -1,4 +1,5 @@
 -r requirements.txt
 
-# 跑回归测试用（pytest tests/）
+# 回归测试与静态检查（CI 里也会跑）
 pytest
+pyflakes

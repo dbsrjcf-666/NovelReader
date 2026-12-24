@@ -4,6 +4,9 @@ import pytest
 
 from conftest import pump
 
+import novelreader.net as net_mod
+import novelreader.ui.main_window as mw_mod
+
 
 def _release(tag, notes="", assets=None):
     return {
@@ -20,7 +23,7 @@ def test_check_for_update_finds_newer(nr, monkeypatch):
         {"name": "NovelReader-Portable.exe",
          "browser_download_url": "https://example.com/NovelReader-Portable.exe",
          "size": 123}])
-    monkeypatch.setattr(nr, "http_get", lambda *a, **k: json.dumps(payload))
+    monkeypatch.setattr(net_mod, "http_get", lambda *a, **k: json.dumps(payload))
     info = nr.check_for_update()
     assert info is not None
     assert info["version"] == "v9.9.9"
@@ -31,23 +34,23 @@ def test_check_for_update_finds_newer(nr, monkeypatch):
 
 def test_check_for_update_same_or_older_is_none(nr, monkeypatch):
     for tag in ("v" + nr.APP_VERSION, "v1.0.0", "v1.1.0"):
-        monkeypatch.setattr(nr, "http_get", lambda *a, _t=tag, **k: json.dumps(_release(_t)))
+        monkeypatch.setattr(net_mod, "http_get", lambda *a, _t=tag, **k: json.dumps(_release(_t)))
         assert nr.check_for_update() is None, tag
 
 
 def test_check_for_update_errors(nr, monkeypatch):
-    monkeypatch.setattr(nr, "http_get", lambda *a, **k: "<html>not json</html>")
+    monkeypatch.setattr(net_mod, "http_get", lambda *a, **k: "<html>not json</html>")
     with pytest.raises(nr.SourceError):
         nr.check_for_update()
 
-    monkeypatch.setattr(nr, "http_get", lambda *a, **k: json.dumps(["a list"]))
+    monkeypatch.setattr(net_mod, "http_get", lambda *a, **k: json.dumps(["a list"]))
     with pytest.raises(nr.SourceError):
         nr.check_for_update()
 
     def boom(*a, **k):
         raise RuntimeError("网络挂了")
 
-    monkeypatch.setattr(nr, "http_get", boom)
+    monkeypatch.setattr(net_mod, "http_get", boom)
     with pytest.raises(nr.SourceError):
         nr.check_for_update()
 
@@ -121,7 +124,7 @@ def test_update_checked_new_version_opens_dialog(nr, app, window, monkeypatch):
             opened.append(url.toString())
             return True
 
-    monkeypatch.setattr(nr, "QDesktopServices", FakeServices)
+    monkeypatch.setattr(mw_mod, "QDesktopServices", FakeServices)
 
     class FakeBox:
         clicked = None
@@ -160,7 +163,7 @@ def test_update_checked_new_version_opens_dialog(nr, app, window, monkeypatch):
         def clickedButton(self):
             return self.clicked
 
-    monkeypatch.setattr(nr, "QMessageBox", FakeBox)
+    monkeypatch.setattr(mw_mod, "QMessageBox", FakeBox)
     info = {"version": "v9.9.9", "notes": "新功能", "url": "https://example.com/rel",
             "assets": []}
     window._on_update_checked(True, info, "", silent=False)

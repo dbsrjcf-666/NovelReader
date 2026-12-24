@@ -1,32 +1,83 @@
-import importlib.util
 import os
 import sys
 import tempfile
+import time
 
 import pytest
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MAIN_FILE = os.path.join(ROOT, "online_reader.pyw")
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+
+class _Facade:
+    """测试用门面：在 novelreader 各子模块里查找属性。
+
+    读：返回第一个定义该名字的模块里的值；写（monkeypatch.setattr(nr, ...)）：
+    落到真正拥有该名字的模块上，这样模块内部对全局名的引用也会看到补丁。
+    """
+
+    def __init__(self, modules):
+        object.__setattr__(self, "_mods", modules)
+        object.__setattr__(self, "_cache", {})
+
+    def _find(self, name):
+        cache = object.__getattribute__(self, "_cache")
+        if name in cache:
+            return cache[name]
+        for mod in object.__getattribute__(self, "_mods"):
+            if hasattr(mod, name):
+                cache[name] = mod
+                return mod
+        raise AttributeError(name)
+
+    def __getattr__(self, name):
+        return getattr(self._find(name), name)
+
+    def __setattr__(self, name, value):
+        try:
+            setattr(self._find(name), name, value)
+        except AttributeError:
+            object.__setattr__(self, name, value)
+
+
+class _EmptyRegistry:
+    """测试用的空“旧注册表”，避免真的去读用户 HKCU。"""
+
+    def allKeys(self):
+        return []
+
+    def value(self, key):
+        return None
 
 
 @pytest.fixture(scope="session")
 def nr():
-    """以离屏模式加载主程序，并把 QSettings 指向临时 INI，不碰真实注册表。"""
+    """离屏加载 novelreader 包，并把 APPDATA / 设置文件都指向临时目录。"""
     tmp = tempfile.mkdtemp(prefix="nr_test_")
     os.environ["APPDATA"] = os.path.join(tmp, "appdata")
     os.makedirs(os.environ["APPDATA"], exist_ok=True)
 
-    spec = importlib.util.spec_from_file_location("online_reader", MAIN_FILE)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["online_reader"] = mod
-    spec.loader.exec_module(mod)
+    import novelreader
+    from novelreader import (app, book, config, htmlutil, logs, models, net,
+                             paths, settings, themes, threads, utils)
+    from novelreader import sources
+    from novelreader.ui import (detail_page, main_window, net_search,
+                                settings_page, shelf_page, side_panel, widgets)
 
-    from PySide6.QtCore import QSettings
-    mod.SETTINGS = QSettings(os.path.join(tmp, "settings.ini"), QSettings.IniFormat)
-    mod._TEST_TMP = tmp
-    return mod
+    # 设置文件放临时目录（保持 SETTINGS 单例对象本身不变，只换文件）
+    settings.SETTINGS.set_path(os.path.join(tmp, "settings.json"))
+    settings.SETTINGS.migrate_from_registry(registry=_EmptyRegistry())
+
+    facade = _Facade([
+        app, main_window, net_search, settings_page, shelf_page, side_panel,
+        detail_page, widgets, threads, book, config, themes, utils, sources,
+        net, settings, paths, logs, models, htmlutil, novelreader,
+    ])
+    object.__setattr__(facade, "_TEST_TMP", tmp)
+    return facade
 
 
 @pytest.fixture(scope="session")
@@ -47,7 +98,6 @@ def clean_settings(nr, app):
 
 def pump(app, ms=0):
     """跑一会儿事件循环（不退出应用）。"""
-    import time
     end = time.time() + ms / 1000.0
     while True:
         app.processEvents()
