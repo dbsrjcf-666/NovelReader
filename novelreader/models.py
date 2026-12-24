@@ -48,7 +48,8 @@ class SearchPage:
         self.total_pages = max(1, total_pages)
 
 class BookMeta:
-    __slots__ = ("title", "author", "status", "update", "intro", "source_name", "book_url")
+    __slots__ = ("title", "author", "status", "update", "intro", "source_name",
+                 "book_url", "total_chapters", "toc_report")
 
     def __init__(self, title="", author="", status="", update="", intro="",
                  source_name="", book_url=""):
@@ -59,6 +60,8 @@ class BookMeta:
         self.intro = intro
         self.source_name = source_name
         self.book_url = book_url
+        self.total_chapters = 0  # 站点声明的总章数（0 表示未知，用于目录完整性校验）
+        self.toc_report = None  # 目录自检结果（见 sources.toccheck.analyze_toc）
 
 class BookFile:
     """整本文件型书源（如知轩藏书）的书籍信息。"""

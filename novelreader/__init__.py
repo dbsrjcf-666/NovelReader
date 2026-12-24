@@ -20,7 +20,7 @@
 import os
 
 APP_NAME = "NovelReader"
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.3.3"
 __version__ = APP_VERSION
 
 UPDATE_REPO = "dbsrjcf-666/NovelReader"

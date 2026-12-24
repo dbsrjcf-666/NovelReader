@@ -19,6 +19,7 @@ from .ttnovels import TtnovelsSource
 from .txt80 import Txt80Source
 from .yunxuange import YunxuangeSource
 from .zxcs import ZxcsSource
+from .toccheck import apply_toc_check, summarize_report
 
 # ---- 以下代码从原单文件 online_reader.pyw 按功能拆分而来 ----
 BOOK_SOURCES = {s.key: s for s in
@@ -233,6 +234,19 @@ def apply_source_config(cfg=None):
                 src.mobile = mob
     return cfg
 
+def _postprocess_toc(src, result):
+    """目录返回后统一做完整性自检（章数、缺标题、跳号、重复地址）。"""
+    try:
+        meta, chapters = result
+    except Exception:
+        return result
+    report = apply_toc_check(meta, chapters)
+    if report.get("incomplete"):
+        log_note("书源 %s 目录可能不完整（%d 章）：%s"
+                 % (getattr(src, "key", "?"), report.get("count", 0),
+                    summarize_report(report)))
+    return result
+
 def _install_mirror_fallback(src):
     """给书源方法套一层“主域名失败自动换镜像域名重试一次”的逻辑。"""
     if getattr(src, "_mirror_fallback", False) or getattr(src, "mirror_self_managed", False):
@@ -244,9 +258,14 @@ def _install_mirror_fallback(src):
             continue
 
         def make(method_name, orig):
+            def finish(result):
+                if method_name == "toc":
+                    return _postprocess_toc(src, result)
+                return result
+
             def wrapped(*args, **kwargs):
                 try:
-                    return orig(*args, **kwargs)
+                    return finish(orig(*args, **kwargs))
                 except Exception as e:
                     homes = _source_home_candidates(src)
                     if len(homes) < 2:
@@ -269,7 +288,7 @@ def _install_mirror_fallback(src):
                         except Exception:
                             pass
                         log_note("书源 %s 已切换到可用镜像：%s" % (src.key, alt))
-                        return result
+                        return finish(result)
                     set_source_home(src, homes[0])
                     src.mirror_homes = tuple(homes[1:])
                     raise last

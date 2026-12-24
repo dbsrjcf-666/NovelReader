@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QAbstractItemView, QComboBox, QDialog, QGroupBox, 
 from ..paths import default_shelf_dir
 from ..settings import SETTINGS
 from ..sources import BOOK_SOURCES, enabled_sources, get_source, source_short_name
-from ..threads import AGGREGATE_KEY, BookInfoEnrichThread, DownloadThread, FileDownloadThread, SearchAllThread, SearchThread, _orphan_qthread, _orphan_threads, remove_incomplete_download, scan_incomplete_downloads, source_key_for_url
+from ..threads import AGGREGATE_KEY, BookInfoEnrichThread, DownloadThread, FileDownloadThread, MissingFixThread, SearchAllThread, SearchThread, _orphan_qthread, _orphan_threads, remove_incomplete_download, scan_incomplete_downloads, source_key_for_url
 from ..utils import safe_filename
 
 # ---- 以下代码从原单文件 online_reader.pyw 按功能拆分而来 ----
@@ -31,6 +31,7 @@ class OnlineSearchDialog(QDialog):
         self.search_all_thread = None
         self._agg_results = {}  # key -> (ok, SearchPage|None, msg, elapsed)
         self.download_thread = None
+        self._missing_thread = None
         self._download_path = ""
         self._pending_notices = []
         self._direct_mode = False
@@ -392,6 +393,8 @@ class OnlineSearchDialog(QDialog):
                                      data.get("total", 0))
         elif kind == "file":
             progress = "整本" if data.get("resumable", True) else "整本（不支持续传）"
+        elif kind == "missing":
+            progress = "缺失 %d 章" % int(data.get("missing", 0) or 0)
         else:
             progress = "临时文件"
         size = self._fmt_size(data.get("size", 0))
@@ -447,17 +450,22 @@ class OnlineSearchDialog(QDialog):
         key = (data or {}).get("source_key") or ""
         can_resume = bool(
             data
-            and data.get("kind") in ("chapters", "file")
+            and data.get("kind") in ("chapters", "file", "missing")
             and data.get("book_url")
             and key in BOOK_SOURCES
         )
         self.incomplete_resume_btn.setEnabled(can_resume)
+        self.incomplete_resume_btn.setText(
+            "补下缺失章节" if (data or {}).get("kind") == "missing" else "继续下载")
         self.incomplete_delete_btn.setEnabled(bool(data))
         self.incomplete_open_btn.setEnabled(bool(data))
 
     def _resume_incomplete(self):
         data = self._current_incomplete()
         if not data:
+            return
+        if data.get("kind") == "missing":
+            self._fix_missing(data)
             return
         key = data.get("source_key") or source_key_for_url(data.get("book_url", ""))
         if key not in BOOK_SOURCES or not data.get("book_url"):
@@ -488,6 +496,59 @@ class OnlineSearchDialog(QDialog):
             self.prog_label.setText("已加入下载队列：%s" % job["title"])
             self._refresh_queue()
         self._refresh_incomplete()
+
+    def _fix_missing(self, data):
+        """补下已跳过（缺失）的章节：把占位标记替换回正文。"""
+        if self._missing_thread is not None:
+            self.prog_label.setText("正在补下缺失章节，请稍候…")
+            return
+        if self.download_thread is not None:
+            QMessageBox.information(self, "正在下载", "请等待当前下载完成后再补下缺失章节。")
+            return
+        dest = data.get("dest") or ""
+        key = data.get("source_key") or source_key_for_url(data.get("book_url", ""))
+        if key not in BOOK_SOURCES or not dest:
+            QMessageBox.information(
+                self, "无法补下",
+                "这条记录没有可用的书源，无法自动补下；可删除该记录后重新下载。")
+            return
+        self._incomplete_active.add(self._norm_path(dest))
+        self.cancel_btn.setEnabled(True)
+        self.cancel_btn.setVisible(True)
+        self.progress.setVisible(True)
+        self.progress.setRange(0, 0)
+        self.progress.setValue(0)
+        self.prog_label.setText("正在补下缺失章节：%s" % (data.get("title") or ""))
+        thread = MissingFixThread(dest, BOOK_SOURCES[key], self)
+        thread.progress.connect(self.on_progress)
+        thread.done.connect(self._on_missing_done)
+        self._missing_dest = dest
+        self._missing_thread = thread
+        thread.start()
+
+    def _on_missing_done(self, ok, message):
+        thread = self._missing_thread
+        self._missing_thread = None
+        dest = getattr(self, "_missing_dest", "")
+        if dest:
+            self._incomplete_active.discard(self._norm_path(dest))
+        if thread is not None:
+            try:
+                thread.wait(500)
+            except Exception:
+                pass
+        self._reset_download_ui()
+        self._refresh_incomplete()
+        self.prog_label.setText((message or "").split("\n")[0])
+        title = "补下完成" if ok else "补下未完成"
+        if ok:
+            self.shelf_rescan_timer.start()
+        if self._is_background():
+            self._pending_notices.append(("info" if ok else "warning", title, message))
+        elif ok:
+            QMessageBox.information(self, title, message)
+        else:
+            QMessageBox.warning(self, title, message)
 
     def _delete_incomplete(self):
         data = self._current_incomplete()
@@ -824,7 +885,7 @@ class OnlineSearchDialog(QDialog):
         }
 
     def do_download(self):
-        if self._search_running():
+        if self._search_running() or self._missing_thread is not None:
             return
         rows = self._selected_rows()
         if not rows:
@@ -1047,6 +1108,11 @@ class OnlineSearchDialog(QDialog):
                 QMessageBox.warning(self, title, text)
 
     def cancel_download(self):
+        if self._missing_thread is not None:
+            self._missing_thread.cancel()
+            self.cancel_btn.setEnabled(False)
+            self.prog_label.setText("正在取消补下…")
+            return
         if self.download_thread is not None:
             for job in self.download_queue:
                 path = job.get("path")
@@ -1066,6 +1132,14 @@ class OnlineSearchDialog(QDialog):
             self.search_thread = None
             _orphan_qthread(t, 800)
         self._cancel_aggregate()
+        if self._missing_thread is not None:
+            t = self._missing_thread
+            self._missing_thread = None
+            try:
+                t.cancel()
+            except Exception:
+                pass
+            _orphan_qthread(t, 800)
         self.download_queue = []
         self.failed_jobs = []
         self.shelf_rescan_timer.stop()

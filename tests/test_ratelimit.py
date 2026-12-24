@@ -1,5 +1,6 @@
 """流控与下载重试：429 限流处理、镜像切换、章节重试、取消。"""
 import json
+import os
 import threading
 import time
 
@@ -228,17 +229,57 @@ def test_download_retries_transient_error(nr, app, clean_settings, tmp_path, mon
     assert src.count("u2") == 2
 
 
-def test_download_fails_after_retries_exhausted(nr, app, clean_settings, tmp_path, monkeypatch):
+def test_download_skips_failed_chapter_and_completes(nr, app, clean_settings, tmp_path, monkeypatch):
+    """章节重试耗尽后跳过并写入占位标记，下载继续完成，缺失章节留待补下。"""
     src = _Source(always_fail={"u2": net_mod.SourceError("一直失败")})
     thread = _make_thread(nr, src, tmp_path, monkeypatch)
     thread._wait_seconds = lambda s: True
     done = []
     thread.done.connect(lambda ok, msg: done.append((ok, msg)))
     thread.run()
-    assert done and done[0][0] is False, done
-    assert "第 2 章" in done[0][1] and "一直失败" in done[0][1]
-    # 首次 + chapter_retries(2) 次重试 = 一共 3 次，然后放弃并保留断点
+    assert done and done[0][0] is True, done
+    assert "1 章下载失败已跳过" in done[0][1]
+    # 首次 + chapter_retries(2) 次重试 = 一共 3 次，然后跳过继续下一章
     assert src.count("u2") == 3
+    assert src.count("u3") == 1
+
+    # 文件里是占位标记而不是正文
+    text = open(thread.file_path, encoding="utf-8").read()
+    marker = nr.DownloadThread.missing_marker(2, "第2章")
+    assert marker in text
+    assert "正文u3" in text and "正文u2" not in text
+
+    # 缺失清单落盘，供“未完成下载”里补下
+    missing_path = thread.file_path + ".missing.json"
+    assert os.path.isfile(missing_path)
+    payload = json.load(open(missing_path, encoding="utf-8"))
+    assert payload["source_key"] == "fake"
+    entry = payload["entries"][0]
+    assert entry["index"] == 2 and entry["url"] == "u2"
+    assert entry["marker"] == marker
+
+    # 扫描“未完成下载”能看到这条缺失任务
+    items = nr.scan_incomplete_downloads(str(tmp_path))
+    kinds = {it["kind"]: it for it in items}
+    assert "missing" in kinds
+    assert kinds["missing"]["missing"] == 1
+    assert kinds["missing"]["dest"] == thread.file_path
+
+
+def test_download_aborts_on_consecutive_failures(nr, app, clean_settings, tmp_path, monkeypatch):
+    """连续多章失败说明站点/网络整体挂了：停下并保留 .part 断点，避免空转。"""
+    src = _Source(always_fail={u: net_mod.SourceError("站点挂了")
+                               for u in ("u2", "u3")})
+    thread = _make_thread(nr, src, tmp_path, monkeypatch)
+    thread.MAX_CONSECUTIVE_FAILURES = 2
+    thread._wait_seconds = lambda s: True
+    done = []
+    thread.done.connect(lambda ok, msg: done.append((ok, msg)))
+    thread.run()
+    assert done and done[0][0] is False, done
+    assert "已保留断点" in done[0][1]
+    assert os.path.isfile(thread.file_path + ".part")
+    assert not os.path.isfile(thread.file_path)  # 未完成，不生成正式文件
 
 
 def test_download_cancel_during_wait(nr, app, clean_settings, tmp_path, monkeypatch):

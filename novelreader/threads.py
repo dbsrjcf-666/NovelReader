@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from .net import RateLimitError, SourceError, check_for_update
 from .settings import SETTINGS
 from .sources import BOOK_SOURCES, enabled_sources, get_source
+from .sources.toccheck import summarize_report
 from .utils import _load_shelf_cache, _save_shelf_cache, book_meta_path, cached_cover_png, load_book_meta, parse_book_info, safe_key, save_book_meta, scan_shelf_files
 
 # ---- 以下代码从原单文件 online_reader.pyw 按功能拆分而来 ----
@@ -248,6 +249,7 @@ class DownloadThread(QThread):
 
     rate_limit_retries = 3  # 被站点限流（429）时最多等几次 Retry-After
     chapter_retries = 2  # 其它临时失败（超时/断线/解析失败）最多重试几次
+    MAX_CONSECUTIVE_FAILURES = 6  # 连续这么多章失败就说明站点/网络整体不可用，停下保留断点
 
     def __init__(self, source, book_url, title, file_path, limit=0, parent=None,
                  author=""):
@@ -260,6 +262,53 @@ class DownloadThread(QThread):
         self.author = author  # 目录页取不到作者时，用搜索结果里的作者兜底
         self._stop = False
         self.failed_chapters = []
+        self._missing = []  # 已跳过的章节（写完文件后写进 .missing.json 供补下）
+
+    @staticmethod
+    def missing_marker(index, title):
+        """文件里缺失章节的占位标记（补下时按这个标记替换回正文）。"""
+        return "【缺失#%d：%s】" % (int(index), str(title or "").strip())
+
+    def missing_path(self):
+        return self.file_path + ".missing.json"
+
+    def _merge_missing(self, entries):
+        """合并缺失清单（同一章只保留最新一条，按章号排序）。"""
+        seen = {}
+        for m in list(self._missing) + list(entries or []):
+            if not isinstance(m, dict):
+                continue
+            try:
+                key = int(m.get("index") or 0)
+            except Exception:
+                continue
+            if key > 0:
+                seen[key] = m
+        self._missing = [seen[k] for k in sorted(seen)]
+        return self._missing
+
+    def _write_missing_sidecar(self, book_title):
+        """把缺失章节清单写到 <书>.missing.json；全部补齐后删除清单。"""
+        entries = self._merge_missing([])
+        path = self.missing_path()
+        if not entries:
+            self._safe_remove(path)
+            return
+        payload = {
+            "book_url": self.book_url,
+            "source_key": getattr(self.source, "key", ""),
+            "source_name": getattr(self.source, "name", ""),
+            "title": book_title,
+            "updated": time.time(),
+            "entries": entries,
+        }
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+            os.replace(tmp, path)
+        except OSError:
+            pass
 
     def cancel(self):
         self._stop = True
@@ -345,6 +394,11 @@ class DownloadThread(QThread):
         try:
             self.progress.emit(0, 0, "正在解析目录…")
             meta, chapters = self.source.toc(self.book_url)
+            toc_note = ""
+            report = getattr(meta, "toc_report", None) or {}
+            if report.get("incomplete"):
+                toc_note = summarize_report(report)
+                self.progress.emit(0, 0, "目录自检：%s（仍会继续下载）" % toc_note)
             if self.limit and self.limit > 0:
                 chapters = chapters[:self.limit]
             total = len(chapters)
@@ -369,6 +423,8 @@ class DownloadThread(QThread):
                             start_index = ni
                             offset = off
                             resume = old_resume
+                            if isinstance(old_resume.get("missing"), list):
+                                self._merge_missing(old_resume.get("missing"))
                 except Exception:
                     resume = None
 
@@ -430,25 +486,50 @@ class DownloadThread(QThread):
                     submit(idx)
 
                 next_index = start_index
+                consecutive_failures = 0
                 while next_index < total:
                     if self._stop:
                         break
+                    chapter = chapters[next_index]
                     fut = futures.pop(next_index, None)
+                    chapter_ok = True
                     try:
                         text = self._chapter_with_retry(
-                            executor, chapters[next_index], next_index, total, fut)
+                            executor, chapter, next_index, total, fut)
                     except Exception as e:
+                        consecutive_failures += 1
+                        chapter_ok = False
                         self.failed_chapters.append(
-                            (next_index + 1, chapters[next_index].title, str(e)))
-                        break
-                    if self._stop or text is None:
-                        break
+                            (next_index + 1, chapter.title, str(e)))
+                        marker = self.missing_marker(next_index + 1, chapter.title)
+                        self._merge_missing([{
+                            "index": next_index + 1,
+                            "title": chapter.title,
+                            "url": chapter.url,
+                            "error": str(e)[:200],
+                            "marker": marker,
+                        }])
+                        if consecutive_failures >= self.MAX_CONSECUTIVE_FAILURES:
+                            self.progress.emit(
+                                next_index, total,
+                                "连续 %d 章失败，已保留断点：%s"
+                                % (consecutive_failures, str(e)[:60]))
+                            break
+                        self.progress.emit(
+                            next_index, total,
+                            "第 %d 章下载失败，已跳过（稍后可补下）：%s"
+                            % (next_index + 1, str(e)[:60]))
+                        text = marker
+                    else:
+                        if self._stop or text is None:
+                            break
+                        consecutive_failures = 0
 
-                    chapter = chapters[next_index]
                     f.write("%s\n\n%s\n\n" % (chapter.title, text))
                     f.flush()
                     next_index += 1
-                    downloaded_now += 1
+                    if chapter_ok:
+                        downloaded_now += 1
                     offset = f.tell()
                     self._write_resume(resume_path, {
                         "book_url": self.book_url, "limit": int(self.limit),
@@ -456,6 +537,7 @@ class DownloadThread(QThread):
                         "offset": offset, "title": book_title,
                         "source_key": getattr(self.source, "key", ""),
                         "source_name": getattr(self.source, "name", ""),
+                        "missing": self._missing,
                     })
                     self.progress.emit(next_index, total, chapter.title)
                     submit(next_index + window - 1)
@@ -464,12 +546,12 @@ class DownloadThread(QThread):
                 self.done.emit(False, "已取消下载，已保留 %d/%d 章；下次继续" %
                                (next_index, total))
                 return
-            if self.failed_chapters:
-                first = self.failed_chapters[0]
+            if self.failed_chapters and next_index < total:
+                last = self.failed_chapters[-1]
                 self.done.emit(
                     False,
-                    "第 %d 章《%s》下载失败：%s\n已保留断点，可直接重试这一章"
-                    % (first[0], first[1], first[2]))
+                    "第 %d 章《%s》下载失败：%s\n已保留断点（完成 %d/%d 章），可直接重试"
+                    % (last[0], last[1], last[2], next_index, total))
                 return
             if next_index < total:
                 self.done.emit(False, "下载未完成：%d/%d 章" % (next_index, total))
@@ -488,10 +570,17 @@ class DownloadThread(QThread):
                 author=meta.author or self.author,
                 intro=getattr(meta, "intro", ""), status=meta.status,
                 source_name=self.source.name, book_url=self.book_url)
-            if start_index > 0:
+            self._write_missing_sidecar(book_title)
+            if self._missing:
+                summary = ("完成：共 %d 章，其中 %d 章下载失败已跳过"
+                           "（可在“未完成下载”里补下）"
+                           % (total, len(self._missing)))
+            elif start_index > 0:
                 summary = "完成：共 %d 章（本次续传 %d 章）" % (total, downloaded_now)
             else:
                 summary = "完成：%d 章" % total
+            if toc_note:
+                summary += "\n目录自检提示：%s" % toc_note
             self.done.emit(True, summary + "\n" + self.file_path)
         except Exception as e:
             # 已写入的章节和 resume 清单保留，避免网络/磁盘异常后从头再来
@@ -510,6 +599,130 @@ class DownloadThread(QThread):
                 os.remove(path)
         except OSError:
             pass
+
+class MissingFixThread(QThread):
+    """补下下载时被跳过的缺失章节：把正文替换回 .txt 里的占位标记。
+
+    清单来自 <书>.missing.json；全部补齐后删除清单，还有失败的保留供下次再试。
+    """
+
+    progress = Signal(int, int, str)
+    done = Signal(bool, str)
+
+    def __init__(self, file_path, source, parent=None):
+        super().__init__(parent)
+        self.file_path = file_path
+        self.missing_path = file_path + ".missing.json"
+        self.source = source
+        self._stop = False
+        self.fixed = 0
+        self.remaining = []
+
+    def cancel(self):
+        self._stop = True
+
+    def _read_missing(self):
+        try:
+            with open(self.missing_path, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _wait(self, seconds):
+        end = time.time() + max(0.0, float(seconds or 0.0))
+        while True:
+            if self._stop:
+                return False
+            left = end - time.time()
+            if left <= 0:
+                return True
+            time.sleep(min(0.25, left))
+
+    def _fetch_chapter(self, url, index, total):
+        """抓一章正文，最多试 3 次（限流时等一会儿）；被取消/失败返回 None。"""
+        if not url:
+            return None
+        for attempt in range(3):
+            if self._stop:
+                return None
+            try:
+                return self.source.chapter_text(url)
+            except RateLimitError as e:
+                wait = min(60.0, max(float(getattr(e, "retry_after", 0.0) or 0.0), 5.0))
+                self.progress.emit(index, total,
+                                   "第 %d 章被站点限流，等待 %d 秒后重试…"
+                                   % (index + 1, int(wait)))
+                if not self._wait(wait):
+                    return None
+            except Exception:
+                if attempt < 2 and not self._wait(min(8.0, 2.0 + attempt * 3.0)):
+                    return None
+        return None
+
+    def run(self):
+        data = self._read_missing()
+        entries = [e for e in (data.get("entries") or []) if isinstance(e, dict)]
+        if not entries:
+            self.done.emit(False, "没有找到缺失章节清单")
+            return
+        try:
+            with open(self.file_path, encoding="utf-8") as f:
+                text = f.read()
+        except Exception as e:
+            self.done.emit(False, "读取书籍文件失败：%s" % e)
+            return
+
+        total = len(entries)
+        remaining = []
+        for i, entry in enumerate(entries):
+            if self._stop:
+                remaining.extend(entries[i:])
+                break
+            title = str(entry.get("title") or "")
+            self.progress.emit(i, total, "正在补下：%s" % title)
+            fetched = self._fetch_chapter(str(entry.get("url") or ""), i, total)
+            if fetched is None:
+                remaining.append(entry)
+                continue
+            marker = str(entry.get("marker") or "")
+            if marker and marker in text:
+                text = text.replace(marker, fetched, 1)
+            else:
+                text += "\n%s\n\n%s\n\n" % (title, fetched)
+            self.fixed += 1
+            self.progress.emit(i + 1, total, "已补下：%s" % title)
+
+        if self.fixed:
+            try:
+                tmp = self.file_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(text)
+                os.replace(tmp, self.file_path)
+            except Exception as e:
+                self.done.emit(False, "写入书籍文件失败：%s" % e)
+                return
+
+        self.remaining = remaining
+        if remaining:
+            try:
+                data["entries"] = remaining
+                data["updated"] = time.time()
+                tmp = self.missing_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False)
+                os.replace(tmp, self.missing_path)
+            except OSError:
+                pass
+            self.done.emit(False, "已补下 %d 章，还有 %d 章失败（可再试一次）"
+                           % (self.fixed, len(remaining)))
+        else:
+            try:
+                os.remove(self.missing_path)
+            except OSError:
+                pass
+            self.done.emit(True, "已补齐 %d 章缺失章节" % self.fixed)
+
 
 class BookInfoEnrichThread(QThread):
     """整本型书源搜索结果补抓：并发读取书籍页，回填 TXT 大小和状态。"""
@@ -806,7 +1019,40 @@ def scan_incomplete_downloads(folder):
             "mtime": mtime,
         })
 
-    # 4) 没有 resume/download 元数据的 .part
+    # 4) 缺失章节清单：书已经下完，但有几章下载失败被跳过（.missing.json）
+    for name in names:
+        if not name.endswith(".missing.json"):
+            continue
+        dest = os.path.join(folder, name[:-len(".missing.json")])
+        mpath = os.path.join(folder, name)
+        if not os.path.isfile(dest):
+            continue  # 书籍文件不在了，清单没有意义
+        data = _read_json_file(mpath)
+        entries = [e for e in (data.get("entries") or []) if isinstance(e, dict)]
+        if not entries:
+            continue
+        title = str(data.get("title") or "").strip() or os.path.basename(dest)
+        source_key = str(data.get("source_key") or "") or source_key_for_url(
+            str(data.get("book_url") or ""))
+        try:
+            mtime = os.path.getmtime(mpath)
+        except OSError:
+            mtime = time.time()
+        items.append({
+            "kind": "missing",
+            "title": title,
+            "source_key": source_key,
+            "book_url": str(data.get("book_url") or ""),
+            "dest": dest,
+            "folder": folder,
+            "paths": [mpath],
+            "missing": len(entries),
+            "size": os.path.getsize(mpath),
+            "mtime": mtime,
+        })
+        known_parts.add(norm(mpath))
+
+    # 5) 没有 resume/download 元数据的 .part
     for name in names:
         if not name.endswith(".part"):
             continue

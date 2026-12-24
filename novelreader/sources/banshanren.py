@@ -507,6 +507,7 @@ class BanshanrenSource(BookSource):
             expected = int(info.get("c") or 0)
         except Exception:
             expected = 0
+        meta.total_chapters = expected  # 供目录完整性自检（toccheck）比对
         # 详情页里的目录只给前几章和最后一章的标题（其余只有 url），
         # 甚至可能只给一部分；完整目录要去目录页取（全部带标题）。
         if (not chapters
