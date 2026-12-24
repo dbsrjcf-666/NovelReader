@@ -154,6 +154,163 @@ class BanshanrenSource(BookSource):
         m = re.search(r"/novel/(?:[^/?#]*?-)?(\d+)(?:\.html)?/?$", url)
         return m.group(1) if m else ""
 
+    @staticmethod
+    def _rebase(url, base):
+        """把地址改写到当前站点（保留路径），站点换域名后旧书签仍可用。"""
+        url = (url or "").strip()
+        base = base or ""
+        if not url or not base:
+            return url
+        if "://" not in url:
+            return urllib.parse.urljoin(base, url)
+        try:
+            p = urllib.parse.urlsplit(url)
+            b = urllib.parse.urlsplit(base)
+            if not b.netloc:
+                return url
+            return urllib.parse.urlunsplit((b.scheme, b.netloc, p.path, p.query, ""))
+        except Exception:
+            return url
+
+    @staticmethod
+    def _chapter_cid(url):
+        """取章节数字 ID：/book/7448/607737.html 或 /novel/<slug>/607737 → '607737'。"""
+        try:
+            path = urllib.parse.urlsplit(url or "").path
+        except Exception:
+            return ""
+        m = re.search(r"/(\d+)(?:\.html)?/?$", path)
+        return m.group(1) if m else ""
+
+    def _chapters_from_model(self, model, base, aid=""):
+        """把 model.chapters 转成 ChapterRef 列表。
+
+        注意：详情页/阅读页里的 chapters 为了省流量只给前几章和最后一章带 t（标题），
+        中间章节只有 url —— 不能因为没有标题就把它们丢掉。标题等目录页补全，补不到再
+        用序号兜底。章节地址统一成 /book/{aid}/{cid}.html：这个老式路径在旧站
+        （banshanren1）和新站（banshanren2，会 302 到 /novel/<slug>/{cid}）上都能打开。
+        """
+        out, seen = [], set()
+        aid = str(aid or "")
+        for ch in model.get("chapters") or []:
+            if not isinstance(ch, dict):
+                continue
+            href = str(ch.get("url") or "").strip()
+            if not href:
+                continue
+            full = urllib.parse.urljoin(base, href)
+            cid = self._chapter_cid(href)
+            if aid and cid:
+                full = urllib.parse.urljoin(base, "/book/%s/%s.html" % (aid, cid))
+            if full in seen:
+                continue
+            seen.add(full)
+            out.append(ChapterRef(str(ch.get("t") or ""), full))
+        return out
+
+    @staticmethod
+    def _titled_count(chapters):
+        return sum(1 for ch in chapters if ch.title)
+
+    @staticmethod
+    def _merge_titles(chapters, donor):
+        """用目录页的标题补全详情页里缺标题的章节（先按地址匹配，再按顺序兜底）。"""
+        by_url = {ch.url: ch.title for ch in donor if ch.title}
+        for i, ch in enumerate(chapters):
+            if ch.title:
+                continue
+            title = by_url.get(ch.url, "")
+            if not title and i < len(donor):
+                title = donor[i].title
+            if title:
+                ch.title = title
+        return chapters
+
+    @staticmethod
+    def _fill_missing_titles(chapters):
+        for i, ch in enumerate(chapters):
+            if not ch.title:
+                ch.title = "第%d章" % (i + 1)
+        return chapters
+
+    def _catalog_candidates(self, base, book_url, info):
+        """目录页地址：书页模型 books[aid].catalog 优先，其次按路径推导。"""
+        cands = []
+        if isinstance(info, dict):
+            cat = info.get("catalog")
+            if isinstance(cat, str) and cat.strip():
+                cands.append(urllib.parse.urljoin(base, cat.strip()))
+        try:
+            path = urllib.parse.urlsplit(book_url or "").path
+        except Exception:
+            path = ""
+        m = re.search(r"/book/(\d+)(?:\.html)?/?$", path)
+        if m:
+            cands.append(urllib.parse.urljoin(base, "/index/%s/" % m.group(1)))
+        m = re.search(r"(/novel/[^/?#]+)/?(?:catalog)?/?$", path)
+        if m:
+            cands.append(urllib.parse.urljoin(base, m.group(1) + "/catalog"))
+        out = []
+        for c in cands:
+            if c and c not in out:
+                out.append(c)
+        return out
+
+    def _fetch_catalog_chapters(self, base, book_url, info, aid):
+        """取完整目录（含全部章节标题）；都失败返回空列表。"""
+        best = []
+        for cand in self._catalog_candidates(base, book_url, info):
+            try:
+                doc = http_get(cand, self, use_cache=False, retries=0, timeout=25)
+            except Exception:
+                continue
+            model = self._parse_model(doc)
+            if model is None:
+                continue
+            chapters = self._chapters_from_model(model, base, aid)
+            if not chapters:
+                continue
+            if self._titled_count(chapters) >= self._titled_count(best):
+                best = chapters
+            if self._titled_count(chapters) == len(chapters):
+                break  # 全部带标题，不用再试下一个候选
+        return best
+
+    def _toc_book_model(self, book_url, bid):
+        """取书页 model：依次尝试当前站点/候选站点上的地址，返回 (model, base, url)。"""
+        bases = []
+        for b in [self._base] + self._candidate_bases():
+            b = self._norm_base(b or "")
+            if b and b not in bases:
+                bases.append(b)
+        tried = set()
+        for base in bases:
+            urls = []
+            if bid:
+                urls.append(urllib.parse.urljoin(base, "/book/%s.html" % bid))
+            if book_url:
+                urls.append(self._rebase(book_url, base))
+            for url in urls:
+                if not url or url in tried:
+                    continue
+                tried.add(url)
+                try:
+                    doc = http_get(url, self, use_cache=False, retries=0, timeout=25)
+                except Exception:
+                    continue
+                model = self._parse_model(doc)
+                if model is None:
+                    continue
+                if base != self._base:
+                    self._base = base
+                    self._base_time = time.time()
+                    try:
+                        SETTINGS.setValue("sources/banshanren/base", base)
+                    except Exception:
+                        pass
+                return model, base, url
+        return None, self._base or "", book_url
+
     def search(self, keyword, page=1):
         page = max(1, int(page or 1))
         base = self._resolve_base()
@@ -200,15 +357,12 @@ class BanshanrenSource(BookSource):
         return SearchPage(hits, cur_page, total_pages)
 
     def toc(self, book_url):
-        base = self._resolve_base()
         bid = self._book_id(book_url)
-        url = urllib.parse.urljoin(base, "/book/%s.html" % bid) if bid else book_url
-        model = self._parse_model(http_get(url, self, use_cache=False))
-        if model is None and bid:
-            # 旧链接的域名可能已失效：换新站点用书的数字 ID 重建地址再试
-            base = self._resolve_base(force=True)
-            url = urllib.parse.urljoin(base, "/book/%s.html" % bid)
-            model = self._parse_model(http_get(url, self, use_cache=False))
+        try:
+            self._resolve_base()
+        except Exception:
+            pass  # 解析不出来也继续：_toc_book_model 会自己遍历候选站点
+        model, base, url = self._toc_book_model(book_url, bid)
         if model is None:
             raise SourceError("搬山人目录页解析失败（站点结构可能已变化）")
 
@@ -217,6 +371,7 @@ class BanshanrenSource(BookSource):
         info = books.get(str(aid)) if aid is not None else None
         if not isinstance(info, dict) or not info:
             info = next((v for v in books.values() if isinstance(v, dict)), {})
+        aid_str = str(aid or info.get("i") or bid or "")
         meta = BookMeta(source_name=self.name, book_url=url)
         meta.title = str(info.get("t") or model.get("title") or "")
         meta.author = str(info.get("a") or "")
@@ -224,23 +379,65 @@ class BanshanrenSource(BookSource):
         meta.intro = str(info.get("d") or "")
         meta.update = str(info.get("date") or "")
 
-        chapters = []
-        for ch in model.get("chapters") or []:
-            if not isinstance(ch, dict):
-                continue
-            href = ch.get("url") or ""
-            title = str(ch.get("t") or "").strip()
-            if not href or not title:
-                continue
-            chapters.append(ChapterRef(title, urllib.parse.urljoin(base, href)))
+        chapters = self._chapters_from_model(model, base, aid_str)
+        expected = 0
+        try:
+            expected = int(info.get("c") or 0)
+        except Exception:
+            expected = 0
+        # 详情页里的目录只给前几章和最后一章的标题（其余只有 url），
+        # 甚至可能只给一部分；完整目录要去目录页取（全部带标题）。
+        if (not chapters
+                or self._titled_count(chapters) < len(chapters)
+                or (expected and len(chapters) < expected)):
+            catalog = self._fetch_catalog_chapters(base, url, info, aid_str)
+            if catalog:
+                if (len(catalog) >= len(chapters)
+                        and self._titled_count(catalog) >= self._titled_count(chapters)):
+                    chapters = catalog
+                else:
+                    chapters = self._merge_titles(chapters, catalog)
+        chapters = self._fill_missing_titles(chapters)
         if not chapters:
             raise SourceError("目录为空，站点结构可能已变化")
         return meta, chapters
 
+    def _chapter_candidates(self, url):
+        """章节页候选地址：原地址 → 当前站点同路径 → 老式 /book/{aid}/{cid}.html。"""
+        out = []
+        for cand in (url, self._rebase(url, self._base)):
+            cand = (cand or "").strip()
+            if cand and cand not in out:
+                out.append(cand)
+        if self._base:
+            cid = self._chapter_cid(url)
+            try:
+                path = urllib.parse.urlsplit(url or "").path
+            except Exception:
+                path = ""
+            m = re.search(r"/book/(\d+)/", path)
+            if m and cid:
+                cand = urllib.parse.urljoin(
+                    self._base, "/book/%s/%s.html" % (m.group(1), cid))
+                if cand not in out:
+                    out.append(cand)
+        return out
+
     def chapter_text(self, url):
-        model = self._parse_model(http_get(url, self))
+        model = None
+        last_err = None
+        for cand in self._chapter_candidates(url):
+            try:
+                doc = http_get(cand, self, retries=1, timeout=25)
+            except Exception as e:
+                last_err = e
+                continue
+            model = self._parse_model(doc)
+            if model is not None:
+                break
         if model is None:
-            raise SourceError("章节页解析失败（站点结构可能已变化）")
+            raise SourceError("章节页解析失败（站点结构可能已变化）%s"
+                              % ("：%s" % last_err if last_err else ""))
         text = clean_text(fragment_to_text(model.get("text") or ""))
         if not text:
             raise SourceError("正文为空（可能需要登录）")
