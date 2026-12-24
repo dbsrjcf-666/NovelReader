@@ -11,7 +11,7 @@ import urllib.parse
 import urllib.request
 from PySide6.QtCore import QThread, Signal
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from .net import SourceError, check_for_update
+from .net import RateLimitError, SourceError, check_for_update
 from .settings import SETTINGS
 from .sources import BOOK_SOURCES, enabled_sources, get_source
 from .utils import _load_shelf_cache, _save_shelf_cache, book_meta_path, cached_cover_png, load_book_meta, parse_book_info, safe_key, save_book_meta, scan_shelf_files
@@ -246,6 +246,9 @@ class DownloadThread(QThread):
     progress = Signal(int, int, str)
     done = Signal(bool, str)
 
+    rate_limit_retries = 3  # 被站点限流（429）时最多等几次 Retry-After
+    chapter_retries = 2  # 其它临时失败（超时/断线/解析失败）最多重试几次
+
     def __init__(self, source, book_url, title, file_path, limit=0, parent=None,
                  author=""):
         super().__init__(parent)
@@ -260,6 +263,68 @@ class DownloadThread(QThread):
 
     def cancel(self):
         self._stop = True
+
+    def _wait_seconds(self, seconds):
+        """可取消的等待（取消下载时秒停）；返回 False 表示已被取消。"""
+        end = time.time() + max(0.0, float(seconds or 0.0))
+        while True:
+            if self._stop:
+                return False
+            left = end - time.time()
+            if left <= 0:
+                return True
+            time.sleep(min(0.25, left))
+
+    @staticmethod
+    def _is_rate_limited(err):
+        if isinstance(err, RateLimitError):
+            return True
+        return "429" in str(err)
+
+    def _chapter_with_retry(self, executor, chapter, index, total, fut=None):
+        """抓一章正文，失败自己重试：限流等 Retry-After，其它错误短退避。
+
+        fut 是预取窗口里已经提交的 future（没有就自己提交）。
+        取消下载时返回 None。重试次数用尽会抛出最后一次的异常。
+        """
+        limited_tries = 0
+        normal_tries = 0
+        while True:
+            if fut is None:
+                fut = executor.submit(self.source.chapter_text, chapter.url)
+            while not fut.done():
+                if self._stop:
+                    return None
+                time.sleep(0.1)
+            if self._stop:
+                return None
+            try:
+                return fut.result()
+            except Exception as e:
+                fut = None
+                if self._is_rate_limited(e):
+                    limited_tries += 1
+                    if limited_tries > self.rate_limit_retries:
+                        raise
+                    wait = min(310.0, max(
+                        float(getattr(e, "retry_after", 0.0) or 0.0), 5.0))
+                    self.progress.emit(
+                        index, total,
+                        "第 %d 章被站点限流，等待 %d 秒后重试（%d/%d）…"
+                        % (index + 1, int(wait), limited_tries,
+                           self.rate_limit_retries))
+                else:
+                    normal_tries += 1
+                    if normal_tries > self.chapter_retries:
+                        raise
+                    wait = (2.0, 5.0, 10.0)[min(normal_tries - 1, 2)]
+                    self.progress.emit(
+                        index, total,
+                        "第 %d 章下载失败，%d 秒后重试（%d/%d）：%s"
+                        % (index + 1, int(wait), normal_tries,
+                           self.chapter_retries, str(e)[:80]))
+                if not self._wait_seconds(wait):
+                    return None
 
     def _write_resume(self, path, payload):
         try:
@@ -369,20 +434,14 @@ class DownloadThread(QThread):
                     if self._stop:
                         break
                     fut = futures.pop(next_index, None)
-                    if fut is None:
-                        fut = executor.submit(
-                            self.source.chapter_text, chapters[next_index].url)
-                    while not fut.done():
-                        if self._stop:
-                            break
-                        time.sleep(0.1)
-                    if self._stop:
-                        break
                     try:
-                        text = fut.result()
+                        text = self._chapter_with_retry(
+                            executor, chapters[next_index], next_index, total, fut)
                     except Exception as e:
                         self.failed_chapters.append(
                             (next_index + 1, chapters[next_index].title, str(e)))
+                        break
+                    if self._stop or text is None:
                         break
 
                     chapter = chapters[next_index]

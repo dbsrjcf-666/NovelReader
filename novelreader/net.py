@@ -34,12 +34,10 @@ FETCH_RETRIES = 2
 CACHE_TTL = 300  # 页面缓存（秒），同一本书重复下载/翻页时省请求
 
 _net_lock = threading.Lock()
-
 _host_last_time = {}
-
 _host_locks = {}
-
 _host_interval = {}
+_host_paused_until = {}  # 被限流的域名 → 冷却截止时间（time.time()）
 
 _response_cache = {}
 
@@ -105,17 +103,76 @@ def _cache_put(url, text):
 class SourceError(Exception):
     """书源抓取/解析失败的统一异常。"""
 
-def _throttle(host):
+class HTTPStatusError(SourceError):
+    """站点返回了 HTTP 错误状态（404/403/503 等）——说明网络是通的，是站点拒绝。"""
+
+    def __init__(self, status, reason="", retry_after=0.0, url=""):
+        self.status = int(status or 0)
+        self.reason = str(reason or "")
+        self.retry_after = max(0.0, float(retry_after or 0.0))
+        self.url = url or ""
+        host = urllib.parse.urlparse(self.url).netloc if self.url else ""
+        if self.status == 429:
+            text = "HTTP 429 站点限流" + (
+                "（需等待 %d 秒）" % int(self.retry_after) if self.retry_after else "")
+        else:
+            text = "HTTP %s %s" % (self.status, self.reason)
+        if host:
+            text = "请求失败：%s（%s）" % (host, text)
+        super().__init__(text)
+
+class RateLimitError(HTTPStatusError):
+    """HTTP 429：站点限流，通常带 Retry-After；换镜像或等一会儿再请求。"""
+
+RATE_LIMIT_AUTO_WAIT = 30.0  # Retry-After 不超过这个值就在 http_get 里自己等，超过则交给上层（换镜像/暂停）
+
+def _parse_retry_after(value):
+    """解析 Retry-After：既可能是秒数，也可能是 HTTP 日期。"""
+    text = str(value or "").strip()
+    if not text:
+        return 0.0
+    try:
+        return max(0.0, float(text))
+    except Exception:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        dt = parsedate_to_datetime(text)
+        return max(0.0, dt.timestamp() - time.time())
+    except Exception:
+        return 0.0
+
+def mark_host_rate_limited(host, retry_after=0.0):
+    """记住“这个域名被限流了”：后续请求到该域名前先等，且把它的请求间隔拉长。"""
+    wait = max(float(retry_after or 0.0), 1.0)
+    with _net_lock:
+        _host_paused_until[host] = max(_host_paused_until.get(host, 0.0),
+                                       time.time() + wait)
+        cur = _host_interval.get(host, REQUEST_INTERVAL)
+        # 限流后把该域名的请求间隔明显拉长（之后成功也会很慢地回落）
+        _host_interval[host] = min(10.0, max(cur * 2.0, cur + 1.5))
+    return wait
+
+def host_paused_for(host):
+    """该域名还要被限流多少秒（0 表示没有处于限流冷却）。"""
+    with _net_lock:
+        until = _host_paused_until.get(host, 0.0)
+    return max(0.0, until - time.time())
+
+def _throttle(host, min_interval=None):
     """同一域名限制请求的“起始频率”，但按站点表现自适应。
 
     连续成功时逐步缩短间隔；超时/503/429 等失败后拉长，避免加线程后
     把站点打挂。锁只在排队时持有，网络 IO 在锁外进行。
+    min_interval 是书源自带的请求间隔下限（比如限流很紧的站点设大一些）。
     """
     with _net_lock:
         lock = _host_locks.get(host)
         if lock is None:
             lock = _host_locks[host] = threading.Lock()
         interval = _host_interval.get(host, REQUEST_INTERVAL)
+        if min_interval:
+            interval = max(interval, float(min_interval))
     with lock:
         now = time.time()
         wait = interval - (now - _host_last_time.get(host, 0.0))
@@ -127,7 +184,8 @@ def _note_host_result(host, ok):
     with _net_lock:
         current = _host_interval.get(host, REQUEST_INTERVAL)
         if ok:
-            current = max(MIN_REQUEST_INTERVAL, current * 0.92)
+            # 慢慢回落：被限流过的站点不能很快又回到高频率，否则会反复 429
+            current = max(MIN_REQUEST_INTERVAL, current * 0.97)
         else:
             current = min(MAX_REQUEST_INTERVAL, current * 1.45 + 0.08)
         _host_interval[host] = current
@@ -197,7 +255,9 @@ def _fetch_bytes_requests(url, headers, timeout, method="GET", data=None):
                            verify=not _INSECURE_SSL)
     try:
         if resp.status_code >= 400:
-            raise SourceError("HTTP %s %s" % (resp.status_code, resp.reason or ""))
+            retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+            cls = RateLimitError if resp.status_code == 429 else HTTPStatusError
+            raise cls(resp.status_code, resp.reason or "", retry_after, url)
         deadline = time.monotonic() + timeout
         chunks = []
         for chunk in resp.iter_content(65536):
@@ -233,6 +293,10 @@ def _fetch_bytes_urllib(url, headers, timeout, method="GET", data=None):
                         break
                     chunks.append(chunk)
                 box["raw"] = b"".join(chunks)
+        except urllib.error.HTTPError as e:
+            retry_after = _parse_retry_after(e.headers.get("Retry-After") if e.headers else "")
+            cls = RateLimitError if e.code == 429 else HTTPStatusError
+            box["err"] = cls(e.code, e.reason or "", retry_after, url)
         except Exception as e:
             box["err"] = e
 
@@ -282,13 +346,17 @@ def http_get(url, source=None, encoding=None, use_cache=True, ttl=CACHE_TTL,
     wait_timeout = (timeout
                     or (getattr(source, "timeout", None) if source is not None else None)
                     or FETCH_TIMEOUT)
+    min_interval = getattr(source, "request_interval", None) if source is not None else None
+    host = urllib.parse.urlparse(url).netloc
     for attempt in range(total_tries):
         try:
-            _throttle(urllib.parse.urlparse(url).netloc)
+            _throttle(host, min_interval=min_interval)
             raw = None
             if _requests is not None:
                 try:
                     raw = _fetch_bytes_requests(url, headers, wait_timeout)
+                except HTTPStatusError:
+                    raise  # 已经拿到站点的有效 HTTP 响应，换 urllib 再请求一次没有意义
                 except Exception:
                     raw = None  # 兼容个别拒绝 requests 默认头的站点，退回 urllib
             if raw is None:
@@ -298,15 +366,27 @@ def http_get(url, source=None, encoding=None, use_cache=True, ttl=CACHE_TTL,
             text = raw.decode(enc, errors="ignore")
             if use_cache:
                 _cache_put(url, text)
-            _note_host_result(urllib.parse.urlparse(url).netloc, True)
+            _note_host_result(host, True)
             return text
+        except RateLimitError as e:
+            last_err = e
+            mark_host_rate_limited(host, e.retry_after)
+            _note_host_result(host, False)
+            # Retry-After 很长（例如 300 秒）时自己等没意义：直接抛给上层换镜像/暂停
+            if attempt < total_tries - 1 and e.retry_after <= RATE_LIMIT_AUTO_WAIT:
+                time.sleep(min(RATE_LIMIT_AUTO_WAIT,
+                               max(e.retry_after, 1.0 + attempt * 1.5)))
+                continue
+            raise
+        except HTTPStatusError:
+            raise  # 404/403 等：重试也不会变好，别浪费时间
         except Exception as e:
             last_err = e
-            _note_host_result(urllib.parse.urlparse(url).netloc, False)
+            _note_host_result(host, False)
             if attempt < total_tries - 1:
                 time.sleep(1.0 + attempt * 0.8)
     raise SourceError("请求失败：%s（%s）%s" % (
-        urllib.parse.urlparse(url).netloc, last_err, _ssl_failure_hint(last_err)))
+        host, last_err, _ssl_failure_hint(last_err)))
 
 def http_get_json(url, source=None):
     text = http_get(url, source=source, use_cache=False)

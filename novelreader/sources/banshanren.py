@@ -10,7 +10,7 @@ import urllib.request
 from ..htmlutil import clean_text, fragment_to_text
 from ..logs import log_note
 from ..models import BookHit, BookMeta, BookSource, ChapterRef, SearchPage
-from ..net import SourceError, http_get
+from ..net import RateLimitError, SourceError, host_paused_for, http_get
 from ..settings import SETTINGS
 
 # ---- 以下代码从原单文件 online_reader.pyw 按功能拆分而来 ----
@@ -34,14 +34,22 @@ class BanshanrenSource(BookSource):
     encoding = "utf-8"
     referer = None  # 新站不校验 Referer，不带跨站头更稳妥
     supports_paging = True
+    concurrency = 2  # 站点限流很紧（约 30 次/分钟），并发压低一些
+    request_interval = 1.0  # 同一域名两次请求的间隔下限（秒）
     note = ("地址自动跟随“回家的路”(banshanren.app) 匹配可用站点；"
-            "搜索 /search/?searchkey=，目录/正文取自页面内嵌 bs3-model JSON，UTF-8")
+            "搜索 /search/?searchkey=，目录/正文取自页面内嵌 bs3-model JSON，UTF-8；"
+            "下载章节在多个镜像间轮流请求（各自独立限流），被 429 限流时自动等待重试")
 
     PAGE_SIZE = 24
     _BASE_TTL = 1800  # 已选站点 30 分钟内直接复用，不必每次重新探测
     _resolve_lock = threading.Lock()
     _base = None
     _base_time = 0.0
+    _known_bases = ()  # 下载过程中确实能用的镜像（轮询分摊请求，避免触发限流）
+    _probe_failed_at = {}  # 镜像 → 最近一次探测失败时间（避免反复试死域名）
+    _rotate_lock = threading.Lock()
+    _rotate = 0
+    _last_aid = ""  # 最近一次目录解析到的书号（章节 URL 没带书号时兜底）
 
     RE_MODEL = re.compile(
         r'<script[^>]*\bid="bs3-model"[^>]*type="application/json"[^>]*>(.*?)</script>',
@@ -110,6 +118,69 @@ class BanshanrenSource(BookSource):
         doc = http_get(base, self, use_cache=False, retries=0, timeout=15)
         return self._parse_model(doc) is not None
 
+    @staticmethod
+    def _host_of(base):
+        try:
+            return (urllib.parse.urlsplit(base or "").hostname or "").lower()
+        except Exception:
+            return ""
+
+    def _remember_base(self, base):
+        """记住确实能用的站点；下载时多个可用镜像轮流请求，分摊限流额度。"""
+        base = self._norm_base(base or "")
+        if not base or base == self._norm_base(self.road_url):
+            return
+        if base not in self._known_bases:
+            self._known_bases = tuple(self._known_bases) + (base,)
+
+    def _reading_bases(self):
+        """可用的阅读站候选（不联网）：
+
+        优先用已验证可用的镜像（_known_bases）；一个都还没验证过时才退回 alt_homes。
+        绝不把没验证过的域名塞进每章的候选列表——死域名会一路超时，下载会慢到没法用。
+        """
+        out = []
+        road = self._norm_base(self.road_url)
+        for b in [self._base] + list(self._known_bases):
+            b = self._norm_base(b or "")
+            if b and b not in out and b != road:
+                out.append(b)
+        if not out:
+            for b in self.alt_homes:
+                b = self._norm_base(b or "")
+                if b and b not in out and b != road:
+                    out.append(b)
+        return out
+
+    def _probe_other_mirrors(self, limit=3, timeout=8):
+        """目录解析成功后，顺手探一下其它镜像能不能用（下载时轮流分摊限流额度）。"""
+        bases = []
+        for b in list(self.alt_homes) + [self._base]:
+            b = self._norm_base(b or "")
+            if b and b not in bases and b != self._norm_base(self.road_url):
+                bases.append(b)
+        probed = 0
+        now = time.time()
+        for base in bases:
+            if base in self._known_bases:
+                continue
+            if now - self._probe_failed_at.get(base, 0.0) < 1800:
+                continue  # 半小时内探过且不可用，不再重复试（死域名会白等超时）
+            if probed >= limit:
+                break
+            if host_paused_for(self._host_of(base)) > 0:
+                continue
+            probed += 1
+            try:
+                doc = http_get(base, self, use_cache=False, retries=0, timeout=timeout)
+            except Exception:
+                self._probe_failed_at[base] = time.time()
+                continue
+            if self._parse_model(doc) is not None:
+                self._remember_base(base)
+            else:
+                self._probe_failed_at[base] = time.time()
+
     def _resolve_base(self, force=False):
         """返回一个当前可用的站点根地址（如 https://www.banshanren1.com/）。"""
         if not force and self._base and time.time() - self._base_time < self._BASE_TTL:
@@ -128,6 +199,7 @@ class BanshanrenSource(BookSource):
                         changed = self._base != base
                         self._base = base
                         self._base_time = time.time()
+                        self._remember_base(base)
                         try:
                             SETTINGS.setValue("sources/banshanren/base", base)
                         except Exception:
@@ -234,40 +306,53 @@ class BanshanrenSource(BookSource):
         return chapters
 
     def _catalog_candidates(self, base, book_url, info):
-        """目录页地址：书页模型 books[aid].catalog 优先，其次按路径推导。"""
-        cands = []
+        """目录页地址：书页模型 books[aid].catalog 优先，其次按路径推导；多个镜像都试。"""
+        paths = []
         if isinstance(info, dict):
             cat = info.get("catalog")
             if isinstance(cat, str) and cat.strip():
-                cands.append(urllib.parse.urljoin(base, cat.strip()))
+                paths.append(cat.strip())
         try:
             path = urllib.parse.urlsplit(book_url or "").path
         except Exception:
             path = ""
         m = re.search(r"/book/(\d+)(?:\.html)?/?$", path)
         if m:
-            cands.append(urllib.parse.urljoin(base, "/index/%s/" % m.group(1)))
+            paths.append("/index/%s/" % m.group(1))
         m = re.search(r"(/novel/[^/?#]+)/?(?:catalog)?/?$", path)
         if m:
-            cands.append(urllib.parse.urljoin(base, m.group(1) + "/catalog"))
+            paths.append(m.group(1) + "/catalog")
+        bases = [self._norm_base(base or "")]
+        for b in self._ordered_bases():
+            if b not in bases:
+                bases.append(b)
         out = []
-        for c in cands:
-            if c and c not in out:
-                out.append(c)
+        for b in bases:
+            if not b:
+                continue
+            for p in paths:
+                u = urllib.parse.urljoin(b, p)
+                if u and u not in out:
+                    out.append(u)
         return out
 
     def _fetch_catalog_chapters(self, base, book_url, info, aid):
         """取完整目录（含全部章节标题）；都失败返回空列表。"""
         best = []
         for cand in self._catalog_candidates(base, book_url, info):
+            host = self._host_of(cand)
+            if host_paused_for(host) > 0:
+                continue  # 该镜像正在限流冷却，别浪费一次请求
             try:
                 doc = http_get(cand, self, use_cache=False, retries=0, timeout=25)
+            except RateLimitError:
+                continue
             except Exception:
                 continue
             model = self._parse_model(doc)
             if model is None:
                 continue
-            chapters = self._chapters_from_model(model, base, aid)
+            chapters = self._chapters_from_model(model, self._base_of_url(cand), aid)
             if not chapters:
                 continue
             if self._titled_count(chapters) >= self._titled_count(best):
@@ -285,6 +370,8 @@ class BanshanrenSource(BookSource):
                 bases.append(b)
         tried = set()
         for base in bases:
+            if host_paused_for(self._host_of(base)) > 0:
+                continue  # 该镜像还在限流冷却
             urls = []
             if bid:
                 urls.append(urllib.parse.urljoin(base, "/book/%s.html" % bid))
@@ -296,11 +383,14 @@ class BanshanrenSource(BookSource):
                 tried.add(url)
                 try:
                     doc = http_get(url, self, use_cache=False, retries=0, timeout=25)
+                except RateLimitError:
+                    break  # 整个域名被限流，换下一个镜像
                 except Exception:
                     continue
                 model = self._parse_model(doc)
                 if model is None:
                     continue
+                self._remember_base(base)
                 if base != self._base:
                     self._base = base
                     self._base_time = time.time()
@@ -313,24 +403,54 @@ class BanshanrenSource(BookSource):
 
     def search(self, keyword, page=1):
         page = max(1, int(page or 1))
-        base = self._resolve_base()
         query = urllib.parse.urlencode({"searchkey": keyword, "p": page})
-        url = base + "search/?" + query
+        bases = []
+        last_err = None
+        try:
+            base = self._resolve_base()
+            if base:
+                bases.append(base)
+        except SourceError as e:
+            last_err = e
+        for b in self._reading_bases():
+            if b not in bases:
+                bases.append(b)
+        if not bases:
+            raise SourceError("搬山人站点不可用%s"
+                              % ("：%s" % last_err if last_err else ""))
         model = None
+        base = bases[0]
         for attempt in range(2):
-            doc = http_get(url, self, use_cache=False)
-            model = self._parse_model(doc)
-            if model is not None and not (
-                    int(model.get("count") or 0) == 0
-                    and int(model.get("total") or 0) == 0):
+            for base in bases[:2]:
+                url = base + "search/?" + query
+                try:
+                    doc = http_get(url, self, use_cache=False, retries=1)
+                except RateLimitError as e:
+                    last_err = e
+                    continue  # 换另一个镜像搜索
+                except Exception as e:
+                    last_err = e
+                    continue
+                model = self._parse_model(doc)
+                if model is not None and not (
+                        int(model.get("count") or 0) == 0
+                        and int(model.get("total") or 0) == 0):
+                    break
+                model = None
+            if model is not None:
                 break
             if attempt == 0:
-                # 站点偶发返回空模型/被限流：重新挑站点再试一次
-                base = self._resolve_base(force=True)
-                url = base + "search/?" + query
+                # 全部镜像都失败：重新探测一遍站点再试
+                try:
+                    base = self._resolve_base(force=True)
+                    bases = [base] + [b for b in bases if b != base]
+                except SourceError as e:
+                    last_err = e
+                    break
                 time.sleep(0.8)
         if model is None:
-            raise SourceError("搬山人搜索页解析失败（站点结构可能已变化）")
+            raise SourceError("搬山人搜索页解析失败（站点结构可能已变化）%s"
+                              % ("：%s" % last_err if last_err else ""))
 
         books = model.get("books") or {}
         hits = []
@@ -372,6 +492,8 @@ class BanshanrenSource(BookSource):
         if not isinstance(info, dict) or not info:
             info = next((v for v in books.values() if isinstance(v, dict)), {})
         aid_str = str(aid or info.get("i") or bid or "")
+        self._last_aid = aid_str
+        self._remember_base(base)
         meta = BookMeta(source_name=self.name, book_url=url)
         meta.title = str(info.get("t") or model.get("title") or "")
         meta.author = str(info.get("a") or "")
@@ -400,45 +522,90 @@ class BanshanrenSource(BookSource):
         chapters = self._fill_missing_titles(chapters)
         if not chapters:
             raise SourceError("目录为空，站点结构可能已变化")
+        if len(self._known_bases) < 2:
+            # 只有一个可用镜像时下载很容易撞限流：顺手探一下其它镜像
+            self._probe_other_mirrors()
         return meta, chapters
 
+    def _ordered_bases(self, rotate=True):
+        """阅读站候选按“轮询 + 跳过冷却中的站点”排序。
+
+        站点限流是分域名算的（banshanren1 / banshanren2 各有独立额度），
+        并发下载时把请求轮流分到多个镜像，能明显减少 429。
+        rotate=False 时保持“当前站点优先”（搜索/目录用，少试错）。
+        """
+        bases = self._reading_bases()
+        if len(bases) == 0:
+            return bases
+        current_first = [b for b in bases if b == self._norm_base(self._base or "")]
+        others = [b for b in bases if b not in current_first]
+        bases = current_first + others
+        if rotate and len(bases) > 1:
+            with self._rotate_lock:
+                self._rotate = (self._rotate + 1) % len(bases)
+                start = self._rotate
+            bases = bases[start:] + bases[:start]
+        # 被限流冷却中的站点排到最后（只有其它站点都失败时才会用到）
+        bases.sort(key=lambda b: 0 if host_paused_for(self._host_of(b)) <= 0 else 1)
+        return bases
+
     def _chapter_candidates(self, url):
-        """章节页候选地址：原地址 → 当前站点同路径 → 老式 /book/{aid}/{cid}.html。"""
+        """章节页候选地址：多个镜像上的 老式 /book/{aid}/{cid}.html 与原路径。"""
         out = []
-        for cand in (url, self._rebase(url, self._base)):
-            cand = (cand or "").strip()
-            if cand and cand not in out:
-                out.append(cand)
-        if self._base:
-            cid = self._chapter_cid(url)
-            try:
-                path = urllib.parse.urlsplit(url or "").path
-            except Exception:
-                path = ""
-            m = re.search(r"/book/(\d+)/", path)
-            if m and cid:
-                cand = urllib.parse.urljoin(
-                    self._base, "/book/%s/%s.html" % (m.group(1), cid))
-                if cand not in out:
-                    out.append(cand)
+        try:
+            path = urllib.parse.urlsplit(url or "").path
+        except Exception:
+            path = ""
+        cid = self._chapter_cid(url)
+        m = re.search(r"/book/(\d+)/", path)
+        aid = m.group(1) if m else str(getattr(self, "_last_aid", "") or "")
+
+        def add(u):
+            u = (u or "").strip()
+            if u and u not in out:
+                out.append(u)
+
+        bases = self._ordered_bases()
+        for base in bases:
+            if aid and cid:
+                add(urllib.parse.urljoin(base, "/book/%s/%s.html" % (aid, cid)))
+            add(self._rebase(url, base))
+        add(url)  # 兜底：原始地址（可能是别的域名/旧链接）
         return out
 
     def chapter_text(self, url):
         model = None
         last_err = None
+        rate_wait = 0.0
         for cand in self._chapter_candidates(url):
             try:
                 doc = http_get(cand, self, retries=1, timeout=25)
+            except RateLimitError as e:
+                last_err = e
+                rate_wait = max(rate_wait, e.retry_after)
+                continue  # 这个镜像被限流了，换下一个镜像
             except Exception as e:
                 last_err = e
                 continue
             model = self._parse_model(doc)
             if model is not None:
+                self._remember_base(self._base_of_url(cand))
                 break
         if model is None:
+            if rate_wait > 0:
+                raise RateLimitError(429, "站点限流", rate_wait, url)
             raise SourceError("章节页解析失败（站点结构可能已变化）%s"
                               % ("：%s" % last_err if last_err else ""))
         text = clean_text(fragment_to_text(model.get("text") or ""))
         if not text:
             raise SourceError("正文为空（可能需要登录）")
         return text
+
+    def _base_of_url(self, url):
+        try:
+            p = urllib.parse.urlsplit(url or "")
+            if p.scheme and p.netloc:
+                return "%s://%s/" % (p.scheme, p.netloc)
+        except Exception:
+            pass
+        return ""
