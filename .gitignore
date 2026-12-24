@@ -19,3 +19,4 @@ _probe/
 # 运行产物
 *.log
 _t*.py
+.pytest_cache/

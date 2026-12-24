@@ -1,0 +1,4 @@
+-r requirements.txt
+
+# 跑回归测试用（pytest tests/）
+pytest

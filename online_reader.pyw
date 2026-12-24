@@ -197,13 +197,13 @@ from PySide6.QtCore import (
     QBuffer, QIODevice, QUrl, QLockFile, QStandardPaths
 )
 from PySide6.QtGui import (
-    QFont, QTextCursor, QTextBlockFormat, QPalette, QColor,
+    QFont, QTextCursor, QTextBlockFormat, QTextCharFormat, QPalette, QColor,
     QKeySequence, QShortcut, QTextDocument, QGuiApplication,
     QIcon, QPixmap, QImage, QPainter, QPen, QBrush, QCursor, QDrag,
     QDesktopServices
 )
 from PySide6.QtWidgets import (
-    QApplication, QWidget, QTextBrowser, QVBoxLayout, QHBoxLayout,
+    QApplication, QWidget, QTextBrowser, QTextEdit, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QToolButton, QLineEdit, QListWidget,
     QListWidgetItem, QDialog, QFrame, QSlider, QComboBox, QSpinBox,
     QDoubleSpinBox, QFormLayout, QFileDialog, QMessageBox,
@@ -232,7 +232,11 @@ def set_insecure_ssl(flag):
 SETTINGS = QSettings("MinimalReader", "NovelReader")
 
 APP_NAME = "NovelReader"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
+
+UPDATE_REPO = "dbsrjcf-666/NovelReader"
+UPDATE_API_URL = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
+UPDATE_RELEASES_URL = "https://github.com/%s/releases" % UPDATE_REPO
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
@@ -592,6 +596,49 @@ def http_get_json(url, source=None):
         return json.loads(text)
     except Exception as e:
         raise SourceError("接口返回的不是合法 JSON：%s" % e)
+
+
+# ---------------- 更新检查（GitHub Releases） ----------------
+
+def parse_version(text):
+    """把 'v1.2.3' 之类的版本号转成可比较的元组；解析不出数字时返回 ()。"""
+    nums = re.findall(r"\d+", str(text or ""))
+    return tuple(int(x) for x in nums[:4]) if nums else ()
+
+
+def check_for_update(timeout=8):
+    """查询 GitHub 最新 Release。
+
+    返回 dict(version, name, notes, url, assets) 表示有新版本；返回 None 表示已是最新；
+    网络或返回异常抛 SourceError。
+    """
+    try:
+        raw = http_get(UPDATE_API_URL, use_cache=False, retries=0, timeout=timeout)
+    except Exception as e:
+        raise SourceError("检查更新失败：%s" % e)
+    try:
+        data = json.loads(raw)
+    except Exception as e:
+        raise SourceError("检查更新失败：返回内容不是合法 JSON（%s）" % e)
+    if not isinstance(data, dict):
+        raise SourceError("检查更新失败：返回格式异常")
+    tag = str(data.get("tag_name") or data.get("name") or "").strip()
+    latest = parse_version(tag)
+    if not latest or latest <= parse_version(APP_VERSION):
+        return None
+    assets = []
+    for a in data.get("assets") or []:
+        if isinstance(a, dict) and a.get("browser_download_url"):
+            assets.append({"name": str(a.get("name") or ""),
+                           "url": str(a.get("browser_download_url") or ""),
+                           "size": int(a.get("size") or 0)})
+    return {
+        "version": tag,
+        "name": str(data.get("name") or tag),
+        "notes": str(data.get("body") or "").strip(),
+        "url": str(data.get("html_url") or UPDATE_RELEASES_URL),
+        "assets": assets,
+    }
 
 
 def http_post_text(url, form, source=None, encoding=None, timeout=None,
@@ -3410,6 +3457,7 @@ DEFAULTS = {
     "stealth_hide": False,  # 鼠标移出窗口自动隐身
     "insecure_ssl": False,  # 忽略 HTTPS 证书错误（默认校验，仅个别站点需要时再开）
     "remember_last_book": True,  # 启动时自动打开上次读的书并回到上次位置
+    "check_update": True,  # 启动时自动检查 GitHub 新版本
 }
 
 ENCODING_CHOICES = [
@@ -3966,7 +4014,8 @@ def load_cfg():
                 cfg[k] = float(v)
             except Exception:
                 pass
-        elif k in ("stealth_hide", "insecure_ssl", "remember_last_book"):
+        elif k in ("stealth_hide", "insecure_ssl", "remember_last_book",
+                   "check_update"):
             if isinstance(v, bool):
                 cfg[k] = v
             else:
@@ -4851,6 +4900,7 @@ class SettingsPage(QWidget):
     window_size_changed = Signal(int, int)
     reload_requested = Signal()
     about_requested = Signal()
+    update_requested = Signal()
 
     def __init__(self):
         super().__init__()
@@ -5089,6 +5139,12 @@ class SettingsPage(QWidget):
             "开启后所有抓取和下载都不校验证书，可能被中间人篡改内容。")
         form.addRow("网络证书", self.insecure_ssl_check)
 
+        self.update_check = QCheckBox("启动时自动检查更新")
+        self.update_check.setToolTip(
+            "开启后每天最多一次在后台查询 GitHub 上的最新版本，有新版本时提示前往下载；\n"
+            "也可以在下方点“检查更新”手动检查。")
+        form.addRow("版本更新", self.update_check)
+
         lay.addLayout(form)
         lay.addWidget(self.source_group)
 
@@ -5096,9 +5152,13 @@ class SettingsPage(QWidget):
         btn_row.setSpacing(6)
         self.reset_btn = QPushButton("恢复默认")
         self.reset_btn.clicked.connect(self.reset)
+        self.update_btn = QPushButton("检查更新")
+        self.update_btn.setToolTip("立即查询 GitHub 上的最新版本")
+        self.update_btn.clicked.connect(self.update_requested.emit)
         self.about_btn = QPushButton("关于 / 版本")
         self.about_btn.clicked.connect(self.about_requested.emit)
         btn_row.addWidget(self.reset_btn)
+        btn_row.addWidget(self.update_btn)
         btn_row.addWidget(self.about_btn)
         btn_row.addStretch(1)
         lay.addLayout(btn_row)
@@ -5118,6 +5178,7 @@ class SettingsPage(QWidget):
         self.stealth_check.toggled.connect(self._on_change)
         self.remember_check.toggled.connect(self._on_change)
         self.insecure_ssl_check.toggled.connect(self._on_change)
+        self.update_check.toggled.connect(self._on_change)
 
     def _update_panel_label(self, v):
         if 0 < v < 280:
@@ -5287,6 +5348,7 @@ class SettingsPage(QWidget):
             "stealth_hide": bool(self.stealth_check.isChecked()),
             "insecure_ssl": bool(self.insecure_ssl_check.isChecked()),
             "remember_last_book": bool(self.remember_check.isChecked()),
+            "check_update": bool(self.update_check.isChecked()),
         }
 
     def set_values(self, cfg):
@@ -5327,6 +5389,7 @@ class SettingsPage(QWidget):
         self.stealth_check.setChecked(bool(cfg.get("stealth_hide", False)))
         self.insecure_ssl_check.setChecked(bool(cfg.get("insecure_ssl", False)))
         self.remember_check.setChecked(bool(cfg.get("remember_last_book", True)))
+        self.update_check.setChecked(bool(cfg.get("check_update", True)))
         self._loading = False
 
     def reset(self):
@@ -5382,7 +5445,9 @@ class SettingsPage(QWidget):
         self.test_btn.setText("测当前" if narrow else "测试当前书源")
         self.test_all_btn.setText("测全部" if narrow else "检测全部书源")
         self.source_cfg_btn.setText("配置" if narrow else "书源配置")
-        for btn in (self.test_btn, self.test_all_btn, self.source_cfg_btn):
+        self.about_btn.setText("关于" if narrow else "关于 / 版本")
+        for btn in (self.test_btn, self.test_all_btn, self.source_cfg_btn,
+                    self.reset_btn, self.update_btn, self.about_btn):
             if narrow:
                 btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
                 btn.setMinimumWidth(52)
@@ -5677,6 +5742,29 @@ class SourceProbeThread(QThread):
         except Exception as e:
             if not self._cancel:
                 self.done.emit("连接失败：%s" % e, False)
+
+
+class UpdateCheckThread(QThread):
+    """后台查 GitHub 最新 Release，避免检查更新时卡住界面。"""
+
+    done = Signal(bool, object, str)  # 成功 / 更新信息(可为 None) / 错误
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        try:
+            info = check_for_update()
+        except Exception as e:
+            if not self._cancel:
+                self.done.emit(False, None, str(e))
+            return
+        if not self._cancel:
+            self.done.emit(True, info, "")
 
 
 def load_source_health():
@@ -8132,6 +8220,11 @@ class SearchBar(QFrame):
         self.edit = QLineEdit()
         self.edit.setPlaceholderText("输入要查找的内容，回车查找下一个")
         lay.addWidget(self.edit, 1)
+        self.count_label = QLabel("")
+        self.count_label.setObjectName("SearchCount")
+        self.count_label.setMinimumWidth(58)
+        self.count_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        lay.addWidget(self.count_label)
         self.prev_btn = QToolButton()
         self.prev_btn.setText("上一个")
         self.next_btn = QToolButton()
@@ -8145,6 +8238,25 @@ class SearchBar(QFrame):
         self.prev_btn.clicked.connect(self.main.search_prev)
         self.next_btn.clicked.connect(self.main.search_next)
         self.close_btn.clicked.connect(self.hide)
+        # 输入时高亮当前窗口里所有匹配，并更新 “第 n / 共 m 个”
+        self.edit.textChanged.connect(self.main._on_search_text_changed)
+
+    def set_count(self, index, total):
+        if total <= 0:
+            has_text = bool(self.edit.text().strip())
+            self.count_label.setText("无匹配" if has_text else "")
+            self.count_label.setStyleSheet(
+                "color:#e5534b; font-size:11px;" if has_text else "")
+            return
+        self.count_label.setText("%d / %d" % (index, total))
+        self.count_label.setStyleSheet("font-size:11px;")
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        try:
+            self.main._clear_search_highlights()
+        except Exception:
+            pass
 
 
 class CommandPalette(QDialog):
@@ -8688,6 +8800,10 @@ class MainWindow(QWidget):
         self.top_bar = OverlayBar(self)
         self.bottom_bar = BottomBar(self)
         self.search_bar = SearchBar(self)
+        self.search_hl_timer = QTimer(self)
+        self.search_hl_timer.setSingleShot(True)
+        self.search_hl_timer.setInterval(180)
+        self.search_hl_timer.timeout.connect(self._refresh_search_highlights)
         self.side_panel = SidePanel(self)
         self.toast = Toast(self)
 
@@ -8911,6 +9027,8 @@ class MainWindow(QWidget):
         self.side_panel.settings_page.window_size_changed.connect(self._apply_window_size)
         self.side_panel.settings_page.reload_requested.connect(self.reload_current_book)
         self.side_panel.settings_page.about_requested.connect(self.show_about)
+        self.side_panel.settings_page.update_requested.connect(
+            lambda: self.start_update_check(silent=False))
 
         sp = self.side_panel.shelf_page
         sp.folder_changed.connect(self.build_shelf)
@@ -9489,6 +9607,8 @@ class MainWindow(QWidget):
         finally:
             self._window_loading = False
         self.update_status()
+        if hasattr(self, "search_bar"):
+            self._refresh_search_highlights()
 
     def _align_window_local(self, local, seq):
         if seq == self._window_seq:
@@ -9998,6 +10118,7 @@ class MainWindow(QWidget):
         self.reader.setTextCursor(cursor)
         self.reader.ensureCursorVisible()
         self.reader.setFocus()
+        QTimer.singleShot(0, self._refresh_search_highlights)
         seq = self._window_seq
         QTimer.singleShot(0, lambda p=local, s=seq: self._align_window_local(p, s))
         QTimer.singleShot(10, lambda p=local, s=seq: self._align_window_local(p, s))
@@ -10021,11 +10142,32 @@ class MainWindow(QWidget):
     def build_bookmarks(self):
         lst = self.side_panel.bookmark_list
         lst.clear()
+        total = max(1, len(self.book.text) - 1) if self.book else 1
         for bm in self.bookmarks:
-            text = bm.get("text", "")
-            item = QListWidgetItem(text[:80] or "（空）")
-            item.setToolTip(text)
-            item.setData(Qt.UserRole, bm.get("pos", 0))
+            pos = max(0, int(bm.get("pos", 0) or 0))
+            pct = int(max(0.0, min(1.0, pos / total)) * 100)
+            chapter = ""
+            if self.book and self.book.chapters:
+                try:
+                    chapter = self.book.chapters[self.book.chapter_index(pos)][0]
+                except Exception:
+                    chapter = ""
+            snippet = (bm.get("text", "") or "").strip()
+            parts = []
+            if chapter:
+                parts.append(chapter)
+            parts.append("%d%%" % pct)
+            if snippet:
+                parts.append(snippet)
+            item = QListWidgetItem(" · ".join(parts)[:120] or "（空）")
+            tip = []
+            if snippet:
+                tip.append(snippet)
+            if chapter:
+                tip.append("章节：%s" % chapter)
+            tip.append("位置：%d%%" % pct)
+            item.setToolTip("\n".join(tip))
+            item.setData(Qt.UserRole, pos)
             lst.addItem(item)
 
     def add_bookmark(self):
@@ -10033,6 +10175,10 @@ class MainWindow(QWidget):
             self.toast.show_message("请先打开一本书")
             return
         pos = self._current_abs_pos()
+        for bm in self.bookmarks:
+            if abs(int(bm.get("pos", 0) or 0) - pos) <= 3:
+                self.toast.show_message("当前位置已有书签")
+                return
         text = self.book.text[pos:pos + 80].replace("\n", " ").strip()
         self.bookmarks.append({"pos": pos, "text": text})
         self.save_bookmarks()
@@ -10059,6 +10205,86 @@ class MainWindow(QWidget):
         self.search_bar.raise_()
         self.search_bar.edit.setFocus()
         self.search_bar.edit.selectAll()
+        self._refresh_search_highlights()
+
+    # ---- 书内搜索：高亮当前窗口里所有匹配 ----
+
+    def _on_search_text_changed(self, *_):
+        if self.search_bar.isVisible():
+            self.search_hl_timer.start()
+
+    def _clear_search_highlights(self):
+        try:
+            self.reader.setExtraSelections([])
+        except Exception:
+            pass
+
+    def _search_match_positions(self, query):
+        """全书里不重叠匹配的绝对位置列表（大小写不敏感）。"""
+        hay = self.book.text if self.book else ""
+        q = (query or "").strip()
+        if not hay or not q:
+            return []
+        low, ql = hay.lower(), q.lower()
+        out, start = [], 0
+        while True:
+            i = low.find(ql, start)
+            if i < 0:
+                break
+            out.append(i)
+            start = i + max(1, len(ql))
+        return out
+
+    def _refresh_search_highlights(self):
+        """只给当前加载的窗口加高亮（全书几十万字不用全部选区），并更新计数。"""
+        if not self.search_bar.isVisible():
+            return
+        query = self.search_bar.edit.text().strip()
+        if not self.book or not query:
+            self._clear_search_highlights()
+            self.search_bar.set_count(0, 0)
+            return
+        matches = self._search_match_positions(query)
+        if not matches:
+            self._clear_search_highlights()
+            self.search_bar.set_count(0, 0)
+            return
+        cursor = self.reader.textCursor()
+        cur_idx = -1
+        if cursor.hasSelection():
+            sel_abs = self._window_start_pos + cursor.selectionStart()
+            if sel_abs in matches:
+                cur_idx = matches.index(sel_abs)
+        if cur_idx < 0:
+            cur_idx = bisect.bisect_left(matches, self._current_abs_pos() + 1) - 1
+            cur_idx = max(0, min(cur_idx, len(matches) - 1))
+
+        doc = self.reader.document()
+        max_pos = max(0, doc.characterCount() - 1)
+        ws, we = self._window_start_pos, self._window_end_pos
+        qlen = len(query)
+        selections = []
+        for i, m in enumerate(matches):
+            if m + qlen <= ws:
+                continue
+            if m >= we:
+                break
+            ls = max(0, min(m - ws, max_pos))
+            le = max(ls, min(m + qlen - ws, max_pos))
+            if le <= ls:
+                continue
+            cur = QTextCursor(doc)
+            cur.setPosition(ls)
+            cur.setPosition(le, QTextCursor.KeepAnchor)
+            sel = QTextEdit.ExtraSelection()
+            sel.cursor = cur
+            fmt = QTextCharFormat()
+            fmt.setBackground(QColor(255, 140, 0, 150) if i == cur_idx
+                              else QColor(255, 215, 0, 90))
+            sel.format = fmt
+            selections.append(sel)
+        self.reader.setExtraSelections(selections)
+        self.search_bar.set_count(cur_idx + 1, len(matches))
 
     def _ensure_search_text(self):
         text = self.search_bar.edit.text().strip()
@@ -10221,19 +10447,94 @@ class MainWindow(QWidget):
             ("检测全部书源", lambda: (self.show_panel("settings"),
                                       self.side_panel.settings_page.test_all_sources())),
             ("关于 %s" % APP_NAME, self.show_about),
+            ("检查更新", lambda: self.start_update_check(silent=False)),
             ("退出", self.close),
         ]
         CommandPalette(self, cmds).exec()
 
     def show_about(self):
         text = (
-            "%s %s\n\n"
             "无边框桌面小说阅读器（TXT / EPUB），内置网络书源。\n\n"
             "配置文件：注册表 HKCU\\Software\\MinimalReader\\NovelReader\n"
             "缓存 / 日志 / 封面：%s\n"
             "当前程序：%s\n"
-            % (APP_NAME, APP_VERSION, _app_data_dir(), sys.executable))
-        QMessageBox.information(self, "关于 %s" % APP_NAME, text)
+            "项目主页：%s"
+            % (_app_data_dir(), sys.executable, UPDATE_RELEASES_URL))
+        box = QMessageBox(self)
+        box.setWindowTitle("关于 %s" % APP_NAME)
+        box.setIcon(QMessageBox.Information)
+        box.setText("%s %s" % (APP_NAME, APP_VERSION))
+        box.setInformativeText(text)
+        check_btn = box.addButton("检查更新", QMessageBox.ActionRole)
+        box.addButton("关闭", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is check_btn:
+            self.start_update_check(silent=False)
+
+    # ---- 更新检查（GitHub Releases） ----
+
+    def maybe_check_update(self):
+        """启动后静默检查更新：每天最多一次，可在设置里关闭。"""
+        if not self.cfg.get("check_update", True):
+            return
+        if QApplication.activeModalWidget() is not None:
+            return
+        try:
+            last = float(SETTINGS.value("app/last_update_check", 0.0) or 0.0)
+        except Exception:
+            last = 0.0
+        if time.time() - last < 24 * 3600:
+            return
+        SETTINGS.setValue("app/last_update_check", time.time())
+        self.start_update_check(silent=True)
+
+    def start_update_check(self, silent=False):
+        if getattr(self, "_update_thread", None) is not None:
+            return
+        if not silent:
+            self.toast.show_message("正在检查更新…")
+        self._update_thread = UpdateCheckThread(self)
+        self._update_thread.done.connect(
+            lambda ok, info, err, silent=silent:
+            self._on_update_checked(ok, info, err, silent))
+        self._update_thread.start()
+
+    def _on_update_checked(self, ok, info, err, silent=False):
+        thread = getattr(self, "_update_thread", None)
+        self._update_thread = None
+        if thread is not None:
+            try:
+                thread.wait(500)
+            except Exception:
+                pass
+        if not ok:
+            if not silent:
+                QMessageBox.information(
+                    self, "检查更新",
+                    "检查更新失败：\n%s\n\n可能是网络问题，稍后再试。" % err)
+            return
+        if not info:
+            if not silent:
+                QMessageBox.information(
+                    self, "检查更新", "当前已是最新版本：%s %s" % (APP_NAME, APP_VERSION))
+            return
+        version = info.get("version", "")
+        if silent and SETTINGS.value("app/last_update_prompted", "", type=str) == version:
+            return  # 同一个版本已经提醒过，不再打扰
+        SETTINGS.setValue("app/last_update_prompted", version)
+        notes = (info.get("notes") or "").strip()
+        if len(notes) > 800:
+            notes = notes[:800] + "…"
+        box = QMessageBox(self)
+        box.setWindowTitle("发现新版本")
+        box.setIcon(QMessageBox.Information)
+        box.setText("发现新版本 %s（当前 %s）" % (version, APP_VERSION))
+        box.setInformativeText(notes or "是否前往下载新版本？")
+        open_btn = box.addButton("前往下载", QMessageBox.AcceptRole)
+        box.addButton("稍后", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is open_btn:
+            QDesktopServices.openUrl(QUrl(info.get("url") or UPDATE_RELEASES_URL))
 
     def maybe_reopen_last_book(self):
         """“阅读记忆”开启时，启动后自动打开上次读的书（自动回到上次位置）。"""
@@ -10624,6 +10925,7 @@ def main():
     else:
         QTimer.singleShot(150, win.maybe_reopen_last_book)
         QTimer.singleShot(400, win.maybe_show_first_run)
+    QTimer.singleShot(2500, win.maybe_check_update)
     code = app.exec()
     try:
         win._instance_guard.close()

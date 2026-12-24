@@ -11,7 +11,9 @@
 - 大文件分段渲染（百万字级 TXT 不卡顿、内存占用低）
 - 字号 / 字体 / 行距 / 段距 / 首行缩进 / 页边距 / 主题（日间、夜间、护眼）/ 文字亮度 / 背景纯度可调
 - 阅读进度按字符位置记忆，换字体重开不丢进度
-- 书签、书内查找、最近阅读、阅读记忆（下次启动自动回到上次的书和位置）
+- 书内查找：高亮当前窗口里全部匹配 + “第 n / 共 m 个”计数（`Ctrl+F` 搜索、`F3` 下一个）
+- 书签：跳转、同一位置去重、列表显示章节名 / 百分比 / 正文摘要
+- 最近阅读、阅读记忆（下次启动自动回到上次的书和位置）
 
 **书架**
 - 文件夹即书架，自动解析文件名里的书名 / 作者并生成封面缓存
@@ -30,6 +32,7 @@
 - “隐身”开关：鼠标移出窗口自动隐藏，移回原区域自动恢复
 - 命令面板（`Ctrl+K`）、窗口标题可伪装为文档名
 - 单实例运行、异常自动落盘日志（`%APPDATA%\MinimalReader\logs`）、首次启动引导
+- 自动更新检查：启动时后台查询 GitHub Releases 最新版本（可在设置里关闭），也可手动「检查更新」
 
 ## 直接使用
 
@@ -47,6 +50,15 @@ python -m venv .venv
 ```
 
 > `keyboard`（全局快捷键）必须安装在运行本程序的解释器里；没装也能用，只是全局快捷键不可用。
+
+### 运行测试
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest
+```
+
+测试以 Qt 离屏模式运行，用临时配置文件和临时 APPDATA，不会碰真实设置，也不需要联网。
 
 ## 打包成 exe
 
@@ -120,7 +132,9 @@ NovelReader-Portable.spec  PyInstaller 配置：onefile（便携版）
 NovelReader.manifest       Windows 清单：PerMonitorV2 DPI 感知 + 长路径
 build_exe.bat              一键打包两个版本
 app_icon.ico / splash.png  图标与启动闪屏
-requirements.txt           依赖
+requirements.txt           运行依赖
+requirements-dev.txt       测试依赖（pytest）
+pytest.ini / tests/        回归测试（离屏 Qt，不联网、不写真实配置）
 novel_reader.pyw           早期版本（历史存档，不参与构建）
 new-novel_reader.pyw       早期版本（历史存档，不参与构建）
 _probe.py / _probe_home.py 开发期书源探测脚本
