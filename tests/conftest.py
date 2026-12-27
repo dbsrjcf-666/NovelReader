@@ -1,4 +1,5 @@
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -77,7 +78,8 @@ def nr():
         net, settings, paths, logs, models, htmlutil, novelreader,
     ])
     object.__setattr__(facade, "_TEST_TMP", tmp)
-    return facade
+    yield facade
+    shutil.rmtree(tmp, ignore_errors=True)
 
 
 @pytest.fixture(scope="session")
