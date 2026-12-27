@@ -11,7 +11,7 @@ import urllib.parse
 import urllib.request
 from PySide6.QtCore import QThread, Signal
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from .net import RateLimitError, SourceError, check_for_update
+from .net import RateLimitError, SourceError, check_for_update, is_access_denied
 from .settings import SETTINGS
 from .sources import BOOK_SOURCES, enabled_sources, get_source
 from .sources.toccheck import summarize_report
@@ -617,6 +617,8 @@ class MissingFixThread(QThread):
         self._stop = False
         self.fixed = 0
         self.remaining = []
+        self.last_error = ""   # 最后一次失败的原因（展示给用户）
+        self.abort_reason = ""  # 非空表示“再试也没用，先停下”（403/限流）
 
     def cancel(self):
         self._stop = True
@@ -640,23 +642,41 @@ class MissingFixThread(QThread):
             time.sleep(min(0.25, left))
 
     def _fetch_chapter(self, url, index, total):
-        """抓一章正文，最多试 3 次（限流时等一会儿）；被取消/失败返回 None。"""
+        """抓一章正文。
+
+        站点明确拒绝（403）或被限流时立刻返回 None 并记下原因——继续把所有章节都试一遍
+        只会延长封禁，用户重试也仍是失败。被取消/失败返回 None。
+        """
         if not url:
+            self.last_error = "这一章没有记录地址"
             return None
-        for attempt in range(3):
+        for attempt in range(2):
             if self._stop:
                 return None
             try:
-                return self.source.chapter_text(url)
+                text = self.source.chapter_text(url)
+                self.last_error = ""
+                return text
             except RateLimitError as e:
-                wait = min(60.0, max(float(getattr(e, "retry_after", 0.0) or 0.0), 5.0))
+                self.last_error = str(e)
+                wait = max(float(getattr(e, "retry_after", 0.0) or 0.0), 5.0)
+                if wait > 90:
+                    # Retry-After 太长（常见 300 秒）：不在这里干等，直接告诉用户稍后再试
+                    self.abort_reason = ("站点限制访问，需等待约 %d 秒后再试（HTTP 429 限流）"
+                                         % int(wait))
+                    return None
                 self.progress.emit(index, total,
                                    "第 %d 章被站点限流，等待 %d 秒后重试…"
                                    % (index + 1, int(wait)))
                 if not self._wait(wait):
                     return None
-            except Exception:
-                if attempt < 2 and not self._wait(min(8.0, 2.0 + attempt * 3.0)):
+            except Exception as e:
+                self.last_error = str(e)
+                if is_access_denied(e):
+                    self.abort_reason = ("站点暂时拒绝访问（HTTP 403），通常是刚才请求太频繁被临时封禁，"
+                                         "请等几分钟后再试")
+                    return None
+                if attempt == 0 and not self._wait(3.0):
                     return None
         return None
 
@@ -675,8 +695,9 @@ class MissingFixThread(QThread):
 
         total = len(entries)
         remaining = []
+        consecutive_failures = 0
         for i, entry in enumerate(entries):
-            if self._stop:
+            if self._stop or self.abort_reason:
                 remaining.extend(entries[i:])
                 break
             title = str(entry.get("title") or "")
@@ -684,7 +705,14 @@ class MissingFixThread(QThread):
             fetched = self._fetch_chapter(str(entry.get("url") or ""), i, total)
             if fetched is None:
                 remaining.append(entry)
+                consecutive_failures += 1
+                if self.abort_reason or consecutive_failures >= 3:
+                    if not self.abort_reason and self.last_error:
+                        self.abort_reason = self.last_error
+                    remaining.extend(entries[i + 1:])
+                    break
                 continue
+            consecutive_failures = 0
             marker = str(entry.get("marker") or "")
             if marker and marker in text:
                 text = text.replace(marker, fetched, 1)
@@ -714,8 +742,20 @@ class MissingFixThread(QThread):
                 os.replace(tmp, self.missing_path)
             except OSError:
                 pass
-            self.done.emit(False, "已补下 %d 章，还有 %d 章失败（可再试一次）"
-                           % (self.fixed, len(remaining)))
+            if self._stop:
+                self.done.emit(False, "已取消补下：已补下 %d 章，还剩 %d 章"
+                               % (self.fixed, len(remaining)))
+            elif self.abort_reason:
+                self.done.emit(
+                    False,
+                    "已补下 %d 章，还有 %d 章没补上：%s"
+                    % (self.fixed, len(remaining), self.abort_reason))
+            else:
+                detail = ("（原因：%s）" % self.last_error) if self.last_error else ""
+                self.done.emit(
+                    False,
+                    "已补下 %d 章，还有 %d 章失败%s，可稍后再试一次"
+                    % (self.fixed, len(remaining), detail))
         else:
             try:
                 os.remove(self.missing_path)
@@ -1047,6 +1087,7 @@ def scan_incomplete_downloads(folder):
             "folder": folder,
             "paths": [mpath],
             "missing": len(entries),
+            "last_error": str((entries[0].get("error") or ""))[:160],
             "size": os.path.getsize(mpath),
             "mtime": mtime,
         })

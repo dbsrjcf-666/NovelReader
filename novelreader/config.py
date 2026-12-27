@@ -101,6 +101,6 @@ def load_cfg():
     return cfg
 
 def save_cfg(cfg):
-    for k, v in cfg.items():
-        SETTINGS.setValue("cfg/" + k, v)
+    # 所有配置项一次写入（只落盘一次），避免每个键都重写整个 settings.json
+    SETTINGS.setValues({"cfg/" + k: v for k, v in cfg.items()})
     set_insecure_ssl(cfg.get("insecure_ssl", False))

@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -192,9 +193,30 @@ def set_source_home(src, new_home):
         pass
 
 def _source_home_candidates(src):
-    homes = [getattr(src, "home", "")]
-    homes.extend(getattr(src, "mirror_homes", ()) or ())
+    """该书的候选主域名快照（当前主域在前，镜像在后）。加锁读取，避免读到半改状态。"""
+    lock = getattr(src, "_mirror_lock", None)
+    if lock is not None:
+        with lock:
+            homes = [getattr(src, "home", "")]
+            homes.extend(getattr(src, "mirror_homes", ()) or ())
+    else:
+        homes = [getattr(src, "home", "")]
+        homes.extend(getattr(src, "mirror_homes", ()) or ())
     return _dedupe_homes(homes)
+
+
+def _set_home_locked(src, new_home, mirror_homes=None):
+    """在书源锁内切换主域名（连同 referer/mobile/alt_home 一起改），保证可见状态完整。"""
+    lock = getattr(src, "_mirror_lock", None)
+    if lock is None:
+        set_source_home(src, new_home)
+        if mirror_homes is not None:
+            src.mirror_homes = tuple(mirror_homes)
+        return
+    with lock:
+        set_source_home(src, new_home)
+        if mirror_homes is not None:
+            src.mirror_homes = tuple(mirror_homes)
 
 def apply_source_config(cfg=None):
     """把 sources.json 应用到书源实例：启停、名称、候选域名 + 上次可用的镜像。"""
@@ -248,10 +270,16 @@ def _postprocess_toc(src, result):
     return result
 
 def _install_mirror_fallback(src):
-    """给书源方法套一层“主域名失败自动换镜像域名重试一次”的逻辑。"""
+    """给书源方法套一层“主域名失败自动换镜像域名重试一次”的逻辑。
+
+    切换主域名会改写共享的书源单例（home/referer/mobile/mirror_homes），所以状态读写都
+    在每书源一把 RLock（src._mirror_lock）里进行；请求本身不持锁，避免把下载并发串行化。
+    """
     if getattr(src, "_mirror_fallback", False) or getattr(src, "mirror_self_managed", False):
         return src
     src._mirror_fallback = True
+    if getattr(src, "_mirror_lock", None) is None:
+        src._mirror_lock = threading.RLock()
     for method_name in ("search", "toc", "chapter_text", "book_info"):
         orig = getattr(src, method_name, None)
         if not callable(orig):
@@ -264,33 +292,43 @@ def _install_mirror_fallback(src):
                 return result
 
             def wrapped(*args, **kwargs):
+                home_before = getattr(src, "home", "")
                 try:
                     return finish(orig(*args, **kwargs))
                 except Exception as e:
                     homes = _source_home_candidates(src)
                     if len(homes) < 2:
                         raise
+                    # 只重试“与失败时不同的主域”：如果别的线程已经切过主域，直接用新主域再试
+                    alts = [h for h in homes if not _same_base(h, home_before)]
+                    if not alts:
+                        raise
                     log_note("书源 %s.%s 失败（%s），尝试镜像：%s"
                              % (src.key, method_name, str(e)[:80],
-                                "、".join(homes[1:])))
+                                "、".join(alts)))
                     last = e
-                    for alt in homes[1:]:
-                        set_source_home(src, alt)
+                    last_alt = ""
+                    for alt in alts:
+                        last_alt = alt
+                        _set_home_locked(src, alt)
                         try:
                             result = orig(*args, **kwargs)
                         except Exception as e2:
                             last = e2
                             continue
-                        src.mirror_homes = tuple(
-                            h for h in homes if not _same_base(h, alt))
+                        _set_home_locked(
+                            src, alt,
+                            [h for h in homes if not _same_base(h, alt)])
                         try:
                             SETTINGS.setValue("sources/%s/base" % src.key, alt)
                         except Exception:
                             pass
                         log_note("书源 %s 已切换到可用镜像：%s" % (src.key, alt))
                         return finish(result)
-                    set_source_home(src, homes[0])
-                    src.mirror_homes = tuple(homes[1:])
+                    # 全部镜像都失败：只在没有被别的线程改成其它镜像时才还原原主域，
+                    # 避免把另一个线程刚验证可用的镜像覆盖回去。
+                    if _same_base(getattr(src, "home", ""), last_alt):
+                        _set_home_locked(src, homes[0], homes[1:])
                     raise last
             return wrapped
 

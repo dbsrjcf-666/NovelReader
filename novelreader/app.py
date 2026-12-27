@@ -6,7 +6,7 @@ import time
 from PySide6.QtCore import QLockFile, QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 from .logs import install_exception_hooks, log_exception, log_note
 from .paths import _app_data_dir, _resource_path
 from .settings import SETTINGS
@@ -168,6 +168,24 @@ def _close_splash():
     except Exception:
         pass
 
+def _confirm_parallel_start(lock_error=""):
+    """单实例锁恢复失败时问用户：继续可能和已在运行的实例抢设置/断点文件。"""
+    box = QMessageBox()
+    box.setWindowTitle("可能已有一个 NovelReader 在运行")
+    box.setIcon(QMessageBox.Warning)
+    box.setText("无法接管单实例锁，也没能唤醒已经在运行的窗口。")
+    box.setInformativeText(
+        "如果确实有另一个实例在运行，继续启动可能出现两个窗口同时写设置文件、\n"
+        "同一本书的下载断点互相覆盖。\n\n"
+        "建议先关掉已经打开的窗口；确认没有在运行的话可以继续。\n\n"
+        "锁信息：%s" % (lock_error or "未知"))
+    continue_btn = box.addButton("仍然启动", QMessageBox.AcceptRole)
+    box.addButton("退出", QMessageBox.RejectRole)
+    box.setDefaultButton(continue_btn)
+    box.exec()
+    return box.clickedButton() is continue_btn
+
+
 def main():
     install_exception_hooks()
     # 旧版本设置存在注册表里；首次启动新版本时自动迁移到 settings.json（只做一次）
@@ -189,9 +207,15 @@ def main():
             log_note("已有实例在运行，本次启动只唤醒窗口后退出")
             _close_splash()
             return
-        # 既拿不到锁又没人应答：多半是崩溃残留/权限问题，绝不能再静默退出
+        # 既拿不到锁又没人应答：多半是崩溃残留/权限问题。以前是静默继续启动，
+        # 但两个实例会同时写设置/断点文件，所以改为让用户明确选择。
         if not guard.break_stale_lock():
-            log_note("单实例锁不可用（%s），仍继续启动" % guard.lock_error())
+            log_note("单实例锁不可用（%s），询问用户是否继续启动" % guard.lock_error())
+            if not _confirm_parallel_start(guard.lock_error()):
+                log_note("用户选择退出，避免与已有实例同时写设置/断点")
+                _close_splash()
+                return
+            log_note("用户选择仍然启动（可能有两个实例同时运行）")
         else:
             log_note("已清理残留的单实例锁并继续启动")
 

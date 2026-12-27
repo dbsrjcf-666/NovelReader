@@ -187,10 +187,22 @@ class SettingsStore:
         return _coerce(_decode(raw), default, type)
 
     def setValue(self, key, value):
+        self.setValues({key: value})
+
+    def setValues(self, values, sync=True):
+        """一次写入多个键，只落盘一次。
+
+        拖滑块/改字号这类高频设置变更会一次改十几个键；逐个 setValue 会每个键都
+        重写整个 settings.json，这里合并成一次写入。
+        """
+        if not values:
+            return
         with self._lock:
-            self._data[key] = _encode(value)
+            for key, value in values.items():
+                self._data[key] = _encode(value)
             self._dirty = True
-        self.sync()
+        if sync:
+            self.sync()
 
     def remove(self, key):
         with self._lock:

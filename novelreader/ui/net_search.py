@@ -405,7 +405,7 @@ class OnlineSearchDialog(QDialog):
         return "%s  |  %s  |  %s  |  %s  |  %s%s" % (
             data.get("title", "未命名"), source, progress, size, mtime, stale)
 
-    def _refresh_incomplete(self):
+    def _refresh_incomplete(self, keep_dest=None):
         folder = self._download_folder()
         if not folder:
             self.incomplete_items = []
@@ -413,27 +413,36 @@ class OnlineSearchDialog(QDialog):
             self.incomplete_info.setText("没有可扫描的书架文件夹")
             self.task_tabs.setTabText(1, "未完成下载")
             return
+        current = self._current_incomplete() or {}
+        if keep_dest is None:
+            keep_dest = current.get("dest") or ""
         items = scan_incomplete_downloads(folder)
         self.incomplete_items = []
         self.incomplete_list.blockSignals(True)
         self.incomplete_list.clear()
         total_size = 0
+        select_row = -1
         for data in items:
             dest = data.get("dest") or ""
             if dest and self._norm_path(dest) in self._incomplete_active:
                 continue
             item = QListWidgetItem(self._incomplete_text(data))
             item.setData(Qt.UserRole, data)
-            item.setToolTip(
-                "%s\n%s\n最后修改：%s\n临时文件：\n%s" % (
-                    data.get("title", "未命名"),
-                    data.get("book_url", ""),
-                    time.strftime("%Y-%m-%d %H:%M:%S",
-                                  time.localtime(data.get("mtime", 0))),
-                    "\n".join(data.get("paths") or [])))
+            tip = ["%s" % data.get("title", "未命名"), data.get("book_url", ""),
+                   "最后修改：%s" % time.strftime(
+                       "%Y-%m-%d %H:%M:%S", time.localtime(data.get("mtime", 0)))]
+            if data.get("last_error"):
+                tip.append("上次失败原因：%s" % data["last_error"])
+            tip.append("临时文件：\n%s" % "\n".join(data.get("paths") or []))
+            item.setToolTip("\n".join(tip))
             self.incomplete_list.addItem(item)
+            if keep_dest and self._norm_path(dest) == self._norm_path(keep_dest):
+                select_row = self.incomplete_list.count() - 1
             self.incomplete_items.append(data)
             total_size += int(data.get("size", 0) or 0)
+        if select_row >= 0:
+            # 刷新后保留原来的选中项，补下失败后按钮仍是“补下缺失章节”，不用再点一次列表
+            self.incomplete_list.setCurrentRow(select_row)
         self.incomplete_list.blockSignals(False)
         self.task_tabs.setTabText(
             1, "未完成下载 (%d)" % len(self.incomplete_items))
@@ -538,7 +547,7 @@ class OnlineSearchDialog(QDialog):
             except Exception:
                 pass
         self._reset_download_ui()
-        self._refresh_incomplete()
+        self._refresh_incomplete(keep_dest=dest)
         self.prog_label.setText((message or "").split("\n")[0])
         title = "补下完成" if ok else "补下未完成"
         if ok:
@@ -548,7 +557,8 @@ class OnlineSearchDialog(QDialog):
         elif ok:
             QMessageBox.information(self, title, message)
         else:
-            QMessageBox.warning(self, title, message)
+            QMessageBox.warning(self, title,
+                                "%s\n\n缺失清单已保留，可稍后再次点击“补下缺失章节”。" % message)
 
     def _delete_incomplete(self):
         data = self._current_incomplete()

@@ -135,6 +135,12 @@ class MainWindow(QWidget):
         self.geometry_timer.setInterval(400)
         self.geometry_timer.timeout.connect(self._save_geometry)
 
+        # 设置变更（拖滑块/改字号）时防抖落盘：界面即时生效，但 400ms 内只写一次文件
+        self.cfg_save_timer = QTimer(self)
+        self.cfg_save_timer.setSingleShot(True)
+        self.cfg_save_timer.setInterval(400)
+        self.cfg_save_timer.timeout.connect(self._flush_cfg_save)
+
         self.toc_refresh_timer = QTimer(self)
         self.toc_refresh_timer.setSingleShot(True)
         self.toc_refresh_timer.setInterval(1000)
@@ -1340,9 +1346,12 @@ class MainWindow(QWidget):
             ratio = max(0.0, min(1.0, top_pos / total))
 
             key = safe_key(self.book.path)
-            SETTINGS.setValue("progress/" + key, ratio)
-            SETTINGS.setValue("progress/pos/" + key, int(top_pos))
-            SETTINGS.sync()
+            SETTINGS.setValues({
+                "progress/" + key: ratio,
+                "progress/pos/" + key: int(top_pos),
+            })
+
+        self._save_geometry()
 
         self._save_geometry()
 
@@ -1692,9 +1701,17 @@ class MainWindow(QWidget):
         else:
             self.show_panel(name)
 
+    def _schedule_cfg_save(self):
+        self.cfg_save_timer.start()
+
+    def _flush_cfg_save(self):
+        """把防抖中的设置立即落盘（窗口关闭/切换主题前调用）。"""
+        self.cfg_save_timer.stop()
+        save_cfg(self.cfg)
+
     def on_settings_changed(self):
         self.cfg = self.side_panel.settings_page.values()
-        save_cfg(self.cfg)
+        self._schedule_cfg_save()  # 防抖落盘：滑块连续拖动期间不反复写文件
         if self.side_panel.isVisible():
             self.side_panel.setGeometry(0, 0, self._panel_width(), self.height())
         self.apply_theme(True)
@@ -1708,7 +1725,7 @@ class MainWindow(QWidget):
         pos = self._current_abs_pos()
         path = self.book.path
         self.cfg = self.side_panel.settings_page.values()
-        save_cfg(self.cfg)
+        self._flush_cfg_save()
         self.open_book(path, start_pos=pos)
         self.toast.show_message("已按新编码重新加载")
 
@@ -1716,7 +1733,7 @@ class MainWindow(QWidget):
         if key not in THEMES:
             return
         self.cfg["theme"] = key
-        save_cfg(self.cfg)
+        self._flush_cfg_save()
         self.side_panel.settings_page.set_values(self.cfg)
         self.apply_theme(True)
 
@@ -1986,6 +2003,8 @@ class MainWindow(QWidget):
         self.progress_save_timer.stop()
         self.toc_refresh_timer.stop()
         self.geometry_timer.stop()
+        if self.cfg_save_timer.isActive():
+            self._flush_cfg_save()  # 防抖中的设置别丢
         self._stop_shelf_scan()
         self.side_panel.settings_page.stop_probe()
         self.save_progress()
@@ -1994,9 +2013,10 @@ class MainWindow(QWidget):
                 self._net_dialog.close()
             except RuntimeError:
                 pass
-        SETTINGS.setValue("window/geometry", self.saveGeometry())
-        SETTINGS.setValue("window/maximized", self.isMaximized())
-        SETTINGS.sync()
+        SETTINGS.setValues({
+            "window/geometry": self.saveGeometry(),
+            "window/maximized": self.isMaximized(),
+        })
         self.hover_timer.stop()
         if HAS_KEYBOARD:
             for hk in self._hotkeys:

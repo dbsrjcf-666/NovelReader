@@ -52,6 +52,9 @@ def set_insecure_ssl(flag):
     global _INSECURE_SSL
     _INSECURE_SSL = bool(flag)
 
+_host_family_pref = {}  # host(lower) → socket.AF_INET / socket.AF_INET6（默认 IPv4 优先）
+
+
 def _prefer_ipv4_dns():
     """让 DNS 解析结果里的 IPv4 排在 IPv6 前面（IPv6 仍保留做兜底）。
 
@@ -59,6 +62,10 @@ def _prefer_ipv4_dns():
     Cloudflare 站点（如天空书屋）的 IPv6 线路直接 RST，而 IPv4 完全正常，
     按原顺序尝试就会整站报“连接被重置”。在函数的返回结果里把 AF_INET
     排到最前即可统一解决，且不会丢掉纯 IPv6 的站点。
+
+    但 Cloudflare 上有些站点的 IPv4 出口被风控（403）、IPv6 正常，所以支持
+    按域名切换优先地址族（见 flip_host_family）：http_get 遇到 403 会换另一个
+    地址族再试一次，并把选择记在 _host_family_pref 里。
     """
     orig = socket.getaddrinfo
     if getattr(orig, "_nr_ipv4_first", False):
@@ -67,6 +74,14 @@ def _prefer_ipv4_dns():
     def ipv4_first(*args, **kwargs):
         res = orig(*args, **kwargs)
         try:
+            host = args[0] if args else kwargs.get("host")
+            pref = _host_family_pref.get(str(host or "").lower())
+            if pref == socket.AF_INET6:
+                v6 = [r for r in res if r[0] == socket.AF_INET6]
+                other = [r for r in res if r[0] != socket.AF_INET6]
+                if v6 and other:
+                    return v6 + other
+                return res
             v4 = [r for r in res if r[0] == socket.AF_INET]
             other = [r for r in res if r[0] != socket.AF_INET]
             if v4 and other:
@@ -77,6 +92,20 @@ def _prefer_ipv4_dns():
 
     ipv4_first._nr_ipv4_first = True
     socket.getaddrinfo = ipv4_first
+
+
+def flip_host_family(host):
+    """在 IPv4 / IPv6 之间切换该域名的优先地址族，返回切换后优先的地址族。"""
+    key = str(host or "").lower()
+    cur = _host_family_pref.get(key)
+    nxt = socket.AF_INET6 if cur != socket.AF_INET6 else socket.AF_INET
+    _host_family_pref[key] = nxt
+    return nxt
+
+
+def host_family(host):
+    """该域名当前优先的地址族（默认 AF_INET）。"""
+    return _host_family_pref.get(str(host or "").lower(), socket.AF_INET)
 
 _prefer_ipv4_dns()
 
@@ -125,6 +154,19 @@ class RateLimitError(HTTPStatusError):
     """HTTP 429：站点限流，通常带 Retry-After；换镜像或等一会儿再请求。"""
 
 RATE_LIMIT_AUTO_WAIT = 30.0  # Retry-After 不超过这个值就在 http_get 里自己等，超过则交给上层（换镜像/暂停）
+_RETRY_STATUSES = (500, 502, 503, 504)  # 网关/上游偶发错误：退避重试大概率能过
+ACCESS_DENIED_STATUSES = (403, 451)     # 站点明确拒绝（多为短时封禁/风控）：暂停该域名，别继续打
+ACCESS_DENIED_PAUSE = 120.0             # 403 后该域名的冷却秒数
+
+def is_access_denied(err):
+    """是否是站点拒绝访问（403/451）——继续重试只会让封禁时间变长。"""
+    return (isinstance(err, HTTPStatusError)
+            and int(getattr(err, "status", 0) or 0) in ACCESS_DENIED_STATUSES)
+
+def is_retryable_status(err):
+    """5xx 网关错误：值得退避后重试。"""
+    return (isinstance(err, HTTPStatusError)
+            and int(getattr(err, "status", 0) or 0) in _RETRY_STATUSES)
 
 def _parse_retry_after(value):
     """解析 Retry-After：既可能是秒数，也可能是 HTTP 日期。"""
@@ -348,7 +390,9 @@ def http_get(url, source=None, encoding=None, use_cache=True, ttl=CACHE_TTL,
                     or FETCH_TIMEOUT)
     min_interval = getattr(source, "request_interval", None) if source is not None else None
     host = urllib.parse.urlparse(url).netloc
-    for attempt in range(total_tries):
+    attempt = 0
+    family_flipped = False  # 是否已换过地址族（IPv4 ↔ IPv6）重试，只换一次
+    while attempt < total_tries:
         try:
             _throttle(host, min_interval=min_interval)
             raw = None
@@ -376,17 +420,49 @@ def http_get(url, source=None, encoding=None, use_cache=True, ttl=CACHE_TTL,
             if attempt < total_tries - 1 and e.retry_after <= RATE_LIMIT_AUTO_WAIT:
                 time.sleep(min(RATE_LIMIT_AUTO_WAIT,
                                max(e.retry_after, 1.0 + attempt * 1.5)))
+                attempt += 1
                 continue
             raise
-        except HTTPStatusError:
+        except HTTPStatusError as e:
+            last_err = e
+            if e.status in ACCESS_DENIED_STATUSES and not family_flipped:
+                # 403：Cloudflare 上常见“同一个站 IPv4 被风控、IPv6 正常”。换地址族再试一次
+                # （不消耗重试次数）；不行再暂停域名并抛给上层。
+                family_flipped = True
+                flip_host_family(host)
+                continue
+            if e.status in _RETRY_STATUSES and attempt < total_tries - 1:
+                # 500/502/503/504：上游抖动/网关错误，退避后重试（带 Retry-After 就按它等）
+                _note_host_result(host, False)
+                wait = e.retry_after if e.retry_after > 0 else min(12.0, 1.5 * (2 ** attempt))
+                time.sleep(wait)
+                attempt += 1
+                continue
+            if e.status in ACCESS_DENIED_STATUSES:
+                # 403/451：站点在拒绝我们（IP 被临时封禁/风控），暂停该域名
+                mark_host_rate_limited(host, ACCESS_DENIED_PAUSE)
             raise  # 404/403 等：重试也不会变好，别浪费时间
         except Exception as e:
             last_err = e
             _note_host_result(host, False)
+            if not family_flipped and _looks_connection_error(e):
+                # 连接被重置/断开（IPv6 RST 之类）：换地址族再试一次
+                family_flipped = True
+                flip_host_family(host)
+                continue
             if attempt < total_tries - 1:
                 time.sleep(1.0 + attempt * 0.8)
+                attempt += 1
+                continue
+            attempt += 1
     raise SourceError("请求失败：%s（%s）%s" % (
         host, last_err, _ssl_failure_hint(last_err)))
+
+
+def _looks_connection_error(err):
+    text = str(err).lower()
+    return any(k in text for k in ("connection", "reset", "aborted", "refused",
+                                   "remote end closed", "eof", "10054", "10061"))
 
 def http_get_json(url, source=None):
     text = http_get(url, source=source, use_cache=False)
