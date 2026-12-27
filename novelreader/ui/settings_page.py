@@ -10,7 +10,7 @@ from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFontComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QMessageBox, QPushButton, QRadioButton, QSizePolicy, QSlider, QSpinBox, QVBoxLayout, QWidget
 from ..config import DEFAULTS, ENCODING_CHOICES, MIN_H, MIN_W
 from ..sources import BOOK_SOURCES, enabled_sources, get_source, save_source_config_template
-from ..threads import SourceProbeAllThread, SourceProbeThread, _orphan_qthread, load_source_health, save_source_health_item
+from ..threads import SourceDiagThread, SourceProbeAllThread, _orphan_qthread, load_source_health, save_source_health_item, summarize_diag
 from .widgets import _ClickLabel
 from ..utils import default_font_family
 
@@ -128,8 +128,10 @@ class SettingsPage(QWidget):
 
         test_row = QHBoxLayout()
         test_row.setSpacing(6)
-        self.test_btn = QPushButton("测试当前书源")
-        self.test_btn.setToolTip("对当前选中的书源试搜一次（会顺带检测镜像域名）")
+        self.test_btn = QPushButton("诊断当前书源")
+        self.test_btn.setToolTip(
+            "对当前选中的书源走一遍诊断：首页 → 搜索 → 目录 → 正文（整本文件型书源到书籍页）；\n"
+            "失败时会把当时抓到的页面存到 logs/source_diag_*.html，方便排查站点改版")
         self.test_btn.clicked.connect(self.test_source)
         self.test_all_btn = QPushButton("检测全部书源")
         self.test_all_btn.setToolTip("逐个试搜一次，结果会记在左侧状态列里")
@@ -261,9 +263,15 @@ class SettingsPage(QWidget):
 
         self.update_check = QCheckBox("启动时自动检查更新")
         self.update_check.setToolTip(
-            "开启后每天最多一次在后台查询 GitHub 上的最新版本，有新版本时提示前往下载；\n"
+            "开启后每天最多一次在后台查询 GitHub 上的最新版本，有新版本时可一键下载并替换；\n"
             "也可以在下方点“检查更新”手动检查。")
         form.addRow("版本更新", self.update_check)
+
+        self.auto_check_sources_check = QCheckBox("书源超过 7 天没检测时自动巡检")
+        self.auto_check_sources_check.setToolTip(
+            "开启后，若书源健康记录缺失或超过 7 天，启动后会在后台静默各搜一次；\n"
+            "有书源不可用时用一条提示告诉你，详情在书源列表里看。")
+        form.addRow("书源巡检", self.auto_check_sources_check)
 
         lay.addLayout(form)
         lay.addWidget(self.source_group)
@@ -299,6 +307,7 @@ class SettingsPage(QWidget):
         self.remember_check.toggled.connect(self._on_change)
         self.insecure_ssl_check.toggled.connect(self._on_change)
         self.update_check.toggled.connect(self._on_change)
+        self.auto_check_sources_check.toggled.connect(self._on_change)
 
     def _update_panel_label(self, v):
         if 0 < v < 280:
@@ -333,17 +342,25 @@ class SettingsPage(QWidget):
             return
         self._probe_key = self.current_source_key()
         self.test_btn.setEnabled(False)
-        self.test_label.setText("测试中…")
+        self.test_label.setText(
+            "诊断中（首页 → 搜索 → 目录 → 正文；整本型书源验证到书籍页，约十几秒）…")
         self.test_label.setStyleSheet("")
-        self._probe = SourceProbeThread(get_source(self._probe_key), self)
-        self._probe.done.connect(self._on_probe_done)
+        self._probe = SourceDiagThread(get_source(self._probe_key), self)
+        self._probe.done.connect(self._on_diag_done)
         self._probe.start()
 
-    def _on_probe_done(self, message, ok):
+    def _on_diag_done(self, ok, steps, dump):
         self.test_btn.setEnabled(True)
-        self.test_label.setText(message)
+        lines = []
+        for s in (steps or []):
+            lines.append("%s %s %s" % (s.get("step", ""),
+                                       "✔" if s.get("ok") else "✘",
+                                       s.get("msg", "")))
+        if dump:
+            lines.append("失败时的页面已保存：%s" % dump)
+        self.test_label.setText("\n".join(lines) or "没有结果")
         self.test_label.setStyleSheet("" if ok else "color:#e5534b;")
-        save_source_health_item(self._probe_key, ok, message)
+        save_source_health_item(self._probe_key, ok, summarize_diag(steps, dump))
         self.refresh_source_health()
         self._probe = None
 
@@ -469,6 +486,7 @@ class SettingsPage(QWidget):
             "insecure_ssl": bool(self.insecure_ssl_check.isChecked()),
             "remember_last_book": bool(self.remember_check.isChecked()),
             "check_update": bool(self.update_check.isChecked()),
+            "auto_check_sources": bool(self.auto_check_sources_check.isChecked()),
         }
 
     def set_values(self, cfg):
@@ -510,6 +528,8 @@ class SettingsPage(QWidget):
         self.insecure_ssl_check.setChecked(bool(cfg.get("insecure_ssl", False)))
         self.remember_check.setChecked(bool(cfg.get("remember_last_book", True)))
         self.update_check.setChecked(bool(cfg.get("check_update", True)))
+        self.auto_check_sources_check.setChecked(
+            bool(cfg.get("auto_check_sources", True)))
         self._loading = False
 
     def reset(self):

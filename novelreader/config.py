@@ -23,6 +23,7 @@ DEFAULTS = {
     "insecure_ssl": False,  # 忽略 HTTPS 证书错误（默认校验，仅个别站点需要时再开）
     "remember_last_book": True,  # 启动时自动打开上次读的书并回到上次位置
     "check_update": True,  # 启动时自动检查 GitHub 新版本
+    "auto_check_sources": True,  # 书源健康记录超过 7 天时启动后自动巡检一次
 }
 
 ENCODING_CHOICES = [
@@ -76,7 +77,7 @@ def load_cfg():
             except Exception:
                 pass
         elif k in ("stealth_hide", "insecure_ssl", "remember_last_book",
-                   "check_update"):
+                   "check_update", "auto_check_sources"):
             if isinstance(v, bool):
                 cfg[k] = v
             else:

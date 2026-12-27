@@ -13,6 +13,7 @@ from .settings import SETTINGS
 from .sources import apply_source_config
 from .threads import _orphan_threads
 from .ui.main_window import MainWindow
+from .update import cleanup_old_executable
 
 # ---- 以下代码从原单文件 online_reader.pyw 按功能拆分而来 ----
 def _hard_exit(code=0):
@@ -141,6 +142,7 @@ class SingleInstanceGuard:
                 self.lock.unlock()
             except Exception:
                 pass
+            self.acquired = False
 
 class SafeApplication(QApplication):
     """兜住 Qt 事件/槽函数里的异常：写日志后继续跑，避免 .pyw 里静默失效。"""
@@ -188,6 +190,7 @@ def _confirm_parallel_start(lock_error=""):
 
 def main():
     install_exception_hooks()
+    cleanup_old_executable()  # 上次“下载更新并替换”留下的 .old，旧进程已退出就能删了
     # 旧版本设置存在注册表里；首次启动新版本时自动迁移到 settings.json（只做一次）
     try:
         moved = SETTINGS.migrate_from_registry()
@@ -233,6 +236,7 @@ def main():
         QTimer.singleShot(150, win.maybe_reopen_last_book)
         QTimer.singleShot(400, win.maybe_show_first_run)
     QTimer.singleShot(2500, win.maybe_check_update)
+    QTimer.singleShot(4500, win.maybe_auto_probe_sources)
     code = app.exec()
     try:
         win._instance_guard.close()

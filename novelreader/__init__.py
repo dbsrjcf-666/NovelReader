@@ -13,6 +13,7 @@
     utils.py      文件名 / 元数据 / 封面 / 编码等工具
     book.py       Book（TXT / EPUB 解析与分段）
     threads.py    后台线程（搜索 / 下载 / 探测 / 更新检查）与断点扫描
+    update.py     更新包下载、SHA-256 校验与替换可执行文件
     ui/           界面（主窗口、设置页、书架、网络搜书等）
     hotkeys.py    全局快捷键（keyboard 可选依赖）
     app.py        启动入口（单实例、闪屏、主循环）
@@ -20,7 +21,7 @@
 import os
 
 APP_NAME = "NovelReader"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 __version__ = APP_VERSION
 
 UPDATE_REPO = "dbsrjcf-666/NovelReader"

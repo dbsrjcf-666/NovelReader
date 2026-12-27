@@ -589,6 +589,14 @@ class BanshanrenSource(BookSource):
         bases.sort(key=lambda b: 0 if host_paused_for(self._host_of(b)) <= 0 else 1)
         return bases
 
+    def diag_home(self):
+        """书源诊断用的首页：当前阅读站（home 是“回家的路”，不一定是阅读站）。"""
+        try:
+            bases = self._ordered_bases(rotate=False)
+        except Exception:
+            bases = []
+        return bases[0] if bases else self.home
+
     def _chapter_candidates(self, url):
         """章节页候选地址：原地址所在域名优先，其次其它可用镜像，最后兜底原地址。
 

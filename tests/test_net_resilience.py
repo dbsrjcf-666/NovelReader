@@ -1,5 +1,6 @@
 """网络韧性（IPv4/IPv6 回退、5xx 重试、403 暂停）、设置批量写入、单实例确认、镜像锁。"""
 import json
+import os
 import socket
 
 import pytest
@@ -43,10 +44,12 @@ class _Session:
 @pytest.fixture(autouse=True)
 def _clean_net_state(nr):
     net_mod._host_paused_until.clear()
+    net_mod._host_pause_status.clear()
     net_mod._host_interval.clear()
     net_mod._host_family_pref.clear()
     yield
     net_mod._host_paused_until.clear()
+    net_mod._host_pause_status.clear()
     net_mod._host_interval.clear()
     net_mod._host_family_pref.clear()
 
@@ -103,6 +106,119 @@ def test_looks_connection_error(nr):
     assert net_mod._looks_connection_error(RuntimeError("Remote end closed connection"))
     assert net_mod._looks_connection_error(ConnectionRefusedError(10061, "refused"))
     assert not net_mod._looks_connection_error(ValueError("bad json"))
+
+
+# ---------------- 冷却对所有书源统一生效 ----------------
+
+def test_paused_host_fails_fast_without_network(nr, monkeypatch):
+    """冷却中的域名（403 封禁或 429 限流）不该再打网络：所有书源都走同一条路。"""
+    calls = []
+
+    class _S:
+        def request(self, method, url, **kwargs):
+            calls.append(url)
+            return _Resp(200, {}, b"<html>ok</html>", "OK")
+
+    monkeypatch.setattr(net_mod, "_http_session", lambda: _S())
+
+    net_mod.mark_host_rate_limited("blocked.test", 60, status=403)
+    with pytest.raises(net_mod.HTTPStatusError) as ei:
+        net_mod.http_get("https://blocked.test/x", use_cache=False, retries=2)
+    assert ei.value.status == 403
+    assert "冷却中" in str(ei.value)
+    assert calls == []  # 没发请求
+    assert net_mod.is_access_denied(ei.value)  # 上层仍能识别成“拒绝访问”
+
+    net_mod.mark_host_rate_limited("limited.test", 90, status=429)
+    with pytest.raises(net_mod.RateLimitError) as ei:
+        net_mod.http_get("https://limited.test/x", use_cache=False, retries=2)
+    assert 60 < ei.value.retry_after <= 90  # 剩余冷却时间
+    assert calls == []
+
+    # 其它域名不受影响
+    assert net_mod.http_get("https://free.test/x", use_cache=False) == "<html>ok</html>"
+    assert calls == ["https://free.test/x"]
+
+
+def test_post_search_also_honors_pause(nr, monkeypatch):
+    called = []
+    monkeypatch.setattr(net_mod, "_fetch_bytes_requests",
+                        lambda *a, **k: called.append(a) or b"<html>ok</html>")
+    net_mod.mark_host_rate_limited("post.test", 30, status=403)
+    with pytest.raises(net_mod.HTTPStatusError):
+        net_mod.http_post_text("https://post.test/search", {"k": "v"})
+    assert called == []
+
+
+def test_access_denied_marked_with_status(nr, monkeypatch):
+    session = _Session([_Resp(403, {}, b"", "Forbidden"), _Resp(403, {}, b"", "Forbidden")])
+    monkeypatch.setattr(net_mod, "_http_session", lambda: session)
+    with pytest.raises(net_mod.HTTPStatusError):
+        net_mod.http_get("https://deny.test/a", use_cache=False, retries=1)
+    assert net_mod.host_pause_status("deny.test") == 403
+    net_mod.mark_host_rate_limited("rate.test", 5)
+    assert net_mod.host_pause_status("rate.test") == 429
+
+
+# ---------------- 下载线程：403 快速失败 ----------------
+
+class _DeniedSource:
+    key = "deny_src"
+    name = "403 源"
+    concurrency = 2
+
+    def __init__(self):
+        self.calls = []
+
+    def toc(self, book_url):
+        from novelreader.models import BookMeta, ChapterRef
+        return BookMeta(title="书"), [ChapterRef("第1章", "u1"), ChapterRef("第2章", "u2"),
+                                      ChapterRef("第3章", "u3")]
+
+    def chapter_text(self, url):
+        self.calls.append(url)
+        if url == "u1":
+            return "正文u1"
+        raise net_mod.HTTPStatusError(403, "Forbidden", 0, url)
+
+
+def test_download_aborts_fast_on_403_without_markers(nr, app, clean_settings, tmp_path):
+    src = _DeniedSource()
+    path = str(tmp_path / "书.txt")
+    thread = nr.DownloadThread(src, "https://a.test/book/1/", "书", path)
+    waits = []
+    thread._wait_seconds = lambda s: waits.append(s) or True
+    done = []
+    thread.done.connect(lambda ok, msg: done.append((ok, msg)))
+    thread.run()
+    assert done and done[0][0] is False, done
+    assert "拒绝访问" in done[0][1] and "403" in done[0][1]
+    assert src.calls.count("u2") == 1  # 403 不重试
+    assert waits == []
+    part = path + ".part"
+    assert os.path.isfile(part) and not os.path.isfile(path)
+    text = open(part, encoding="utf-8").read()
+    assert "正文u1" in text
+    assert "【缺失#" not in text  # 整站拒绝访问不写成“缺章节”
+    resume = json.load(open(path + ".resume.json", encoding="utf-8"))
+    assert resume["next_index"] == 1  # 断点停在第 2 章，稍后继续
+
+
+def test_scan_reports_skipped_chapters_for_resume(nr, tmp_path):
+    """未完成下载项要能看出已经跳过了几章（.resume.json 里的 missing 之前没被读出来）。"""
+    part = tmp_path / "书.txt.part"
+    part.write_text("《书》\n\n第1章\n\n正文\n\n", encoding="utf-8")
+    resume = {"book_url": "https://a.test/book/1", "title": "书", "total": 10,
+              "next_index": 4, "offset": 10, "source_key": "deny_src",
+              "missing": [{"index": 2, "title": "第2章", "url": "u2", "marker": "m2"},
+                          {"index": 3, "title": "第3章", "url": "u3", "marker": "m3"}]}
+    (tmp_path / "书.txt.resume.json").write_text(
+        json.dumps(resume, ensure_ascii=False), encoding="utf-8")
+    items = nr.scan_incomplete_downloads(str(tmp_path))
+    chapters = [it for it in items if it["kind"] == "chapters"]
+    assert len(chapters) == 1
+    assert chapters[0]["missing"] == 2
+    assert chapters[0]["next_index"] == 4
 
 
 # ---------------- 5xx 重试 ----------------

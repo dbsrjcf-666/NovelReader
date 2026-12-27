@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QAbstractItemView, QComboBox, QDialog, QGroupBox, 
 from ..paths import default_shelf_dir
 from ..settings import SETTINGS
 from ..sources import BOOK_SOURCES, enabled_sources, get_source, source_short_name
-from ..threads import AGGREGATE_KEY, BookInfoEnrichThread, DownloadThread, FileDownloadThread, MissingFixThread, SearchAllThread, SearchThread, _orphan_qthread, _orphan_threads, remove_incomplete_download, scan_incomplete_downloads, source_key_for_url
+from ..threads import AGGREGATE_KEY, BookInfoEnrichThread, DownloadThread, FileDownloadThread, MissingFixThread, SearchAllThread, SearchThread, _orphan_qthread, _orphan_threads, load_source_health, remove_incomplete_download, scan_incomplete_downloads, source_key_for_url
 from ..utils import safe_filename
 
 # ---- 以下代码从原单文件 online_reader.pyw 按功能拆分而来 ----
@@ -64,9 +64,15 @@ class OnlineSearchDialog(QDialog):
         self.source_combo.setItemData(
             0, "同时搜索所有可用书源，结果按书名+作者合并去重", Qt.ToolTipRole)
         self.source_combo.setToolTip("可选“全部书源（聚合）”一次搜完所有站点")
+        health = load_source_health()
         for key, source in BOOK_SOURCES.items():
-            if getattr(source, "enabled", True):
-                self.source_combo.addItem(source.name, key)
+            if not getattr(source, "enabled", True):
+                continue
+            label = source.name
+            item = health.get(key)
+            if isinstance(item, dict) and item.get("ok") is False:
+                label += "（上次检测不可用）"  # 仍可点，站点可能已恢复
+            self.source_combo.addItem(label, key)
         idx = self.source_combo.findData(source_key)
         if idx < 0:
             idx = 0
@@ -391,6 +397,8 @@ class OnlineSearchDialog(QDialog):
         if kind == "chapters":
             progress = "%d/%d 章" % (data.get("next_index", 0),
                                      data.get("total", 0))
+            if int(data.get("missing", 0) or 0) > 0:
+                progress += "（已跳过 %d 章，继续下载后可补下）" % int(data["missing"])
         elif kind == "file":
             progress = "整本" if data.get("resumable", True) else "整本（不支持续传）"
         elif kind == "missing":
@@ -791,11 +799,16 @@ class OnlineSearchDialog(QDialog):
         else:
             head = "聚合结果 %d 本 · ✔%d ✘%d" % (len(self.hits), len(oks), len(fails))
         self.status_label.setText(head)
+        health = load_source_health()
         lines = []
         for key, (ok, _page, msg, elapsed) in self._agg_results.items():
             name = source_short_name(get_source(key))
-            lines.append("%s：%s" % (name, ("正常，%.1fs" % elapsed) if ok
-                                     else ("失败" + ("（%s）" % msg if msg else ""))))
+            line = "%s：%s" % (name, ("正常，%.1fs" % elapsed) if ok
+                                else ("失败" + ("（%s）" % msg if msg else "")))
+            item = health.get(key)
+            if not ok and isinstance(item, dict) and item.get("ok") is False:
+                line += "；上次检测也不可用"
+            lines.append(line)
         self.status_label.setToolTip("\n".join(lines))
 
     def _start_enrich(self):

@@ -15,7 +15,7 @@ try:
     import requests as _requests
 except Exception:
     _requests = None
-from . import APP_VERSION, UPDATE_API_URL, UPDATE_RELEASES_URL
+from . import APP_VERSION, UPDATE_API_URL, UPDATE_RELEASES_URL, UPDATE_REPO
 
 # ---- 以下代码从原单文件 online_reader.pyw 按功能拆分而来 ----
 HTTP_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -38,6 +38,9 @@ _host_last_time = {}
 _host_locks = {}
 _host_interval = {}
 _host_paused_until = {}  # 被限流的域名 → 冷却截止时间（time.time()）
+_host_pause_status = {}  # 被限流的域名 → 触发冷却的状态码（429 限流 / 403 拒绝访问）
+
+_capture_local = threading.local()  # 书源诊断：记录本线程最近抓到的页面
 
 _response_cache = {}
 
@@ -184,12 +187,17 @@ def _parse_retry_after(value):
     except Exception:
         return 0.0
 
-def mark_host_rate_limited(host, retry_after=0.0):
-    """记住“这个域名被限流了”：后续请求到该域名前先等，且把它的请求间隔拉长。"""
+def mark_host_rate_limited(host, retry_after=0.0, status=429):
+    """记住“这个域名被限流了”：后续请求到该域名前先等，且把它的请求间隔拉长。
+
+    status 记录触发冷却的状态码：429 走限流语义（可等 Retry-After 再试），
+    403/451 走“拒绝访问”语义（别重试，换镜像或稍后再说）。
+    """
     wait = max(float(retry_after or 0.0), 1.0)
     with _net_lock:
-        _host_paused_until[host] = max(_host_paused_until.get(host, 0.0),
-                                       time.time() + wait)
+        until = max(_host_paused_until.get(host, 0.0), time.time() + wait)
+        _host_paused_until[host] = until
+        _host_pause_status[host] = int(status or 429)
         cur = _host_interval.get(host, REQUEST_INTERVAL)
         # 限流后把该域名的请求间隔明显拉长（之后成功也会很慢地回落）
         _host_interval[host] = min(10.0, max(cur * 2.0, cur + 1.5))
@@ -200,6 +208,45 @@ def host_paused_for(host):
     with _net_lock:
         until = _host_paused_until.get(host, 0.0)
     return max(0.0, until - time.time())
+
+def host_pause_status(host):
+    """该域名当前冷却的原因状态码（默认 429）。"""
+    with _net_lock:
+        return int(_host_pause_status.get(host, 429) or 429)
+
+def _paused_error(url):
+    """域名还在冷却里就直接给出错误：所有书源统一遵守冷却，别继续打被封的域名。"""
+    host = urllib.parse.urlparse(url).netloc
+    paused = host_paused_for(host)
+    if paused <= 0.5:
+        return None
+    status = host_pause_status(host)
+    if status in ACCESS_DENIED_STATUSES:
+        return HTTPStatusError(status, "冷却中，%d 秒后可再试" % int(paused + 0.999),
+                               paused, url)
+    return RateLimitError(429, "限流冷却中", paused, url)
+
+def start_capture():
+    """开始记录本线程抓到的页面（书源诊断用）；返回接收列表。"""
+    items = []
+    _capture_local.items = items
+    return items
+
+def stop_capture():
+    """停止记录并返回本线程期间抓到的 [(url, text), ...]。"""
+    items = getattr(_capture_local, "items", None) or []
+    _capture_local.items = None
+    return list(items)
+
+def _record_capture(url, text):
+    items = getattr(_capture_local, "items", None)
+    if items is None:
+        return
+    try:
+        items.append((str(url), str(text)))
+        del items[:-8]  # 只留最近几页，避免长时间抓取吃掉内存
+    except Exception:
+        pass
 
 def _throttle(host, min_interval=None):
     """同一域名限制请求的“起始频率”，但按站点表现自适应。
@@ -373,6 +420,9 @@ def http_get(url, source=None, encoding=None, use_cache=True, ttl=CACHE_TTL,
         cached = _cache_get(url, ttl)
         if cached is not None:
             return cached
+    paused_err = _paused_error(url)
+    if paused_err is not None:
+        raise paused_err
 
     # 注意：部分站点（如天空书屋的 CDN）遇到 Accept-Language 会直接 503，
     # 所以这里只保留最小必要请求头，Referer 由各书源按需提供。
@@ -408,13 +458,14 @@ def http_get(url, source=None, encoding=None, use_cache=True, ttl=CACHE_TTL,
             enc = encoding or (getattr(source, "encoding", None) if source else None) \
                   or _detect_encoding(raw)
             text = raw.decode(enc, errors="ignore")
+            _record_capture(url, text)
             if use_cache:
                 _cache_put(url, text)
             _note_host_result(host, True)
             return text
         except RateLimitError as e:
             last_err = e
-            mark_host_rate_limited(host, e.retry_after)
+            mark_host_rate_limited(host, e.retry_after, status=429)
             _note_host_result(host, False)
             # Retry-After 很长（例如 300 秒）时自己等没意义：直接抛给上层换镜像/暂停
             if attempt < total_tries - 1 and e.retry_after <= RATE_LIMIT_AUTO_WAIT:
@@ -440,7 +491,7 @@ def http_get(url, source=None, encoding=None, use_cache=True, ttl=CACHE_TTL,
                 continue
             if e.status in ACCESS_DENIED_STATUSES:
                 # 403/451：站点在拒绝我们（IP 被临时封禁/风控），暂停该域名
-                mark_host_rate_limited(host, ACCESS_DENIED_PAUSE)
+                mark_host_rate_limited(host, ACCESS_DENIED_PAUSE, status=e.status)
             raise  # 404/403 等：重试也不会变好，别浪费时间
         except Exception as e:
             last_err = e
@@ -476,6 +527,10 @@ def parse_version(text):
     nums = re.findall(r"\d+", str(text or ""))
     return tuple(int(x) for x in nums[:4]) if nums else ()
 
+def update_asset_api_url(asset_id):
+    """Release 附件经 API 下载的地址（api.github.com 通常比 github.com 更好连）。"""
+    return "https://api.github.com/repos/%s/releases/assets/%s" % (UPDATE_REPO, asset_id)
+
 def check_for_update(timeout=8):
     """查询 GitHub 最新 Release。
 
@@ -498,10 +553,15 @@ def check_for_update(timeout=8):
         return None
     assets = []
     for a in data.get("assets") or []:
-        if isinstance(a, dict) and a.get("browser_download_url"):
-            assets.append({"name": str(a.get("name") or ""),
-                           "url": str(a.get("browser_download_url") or ""),
-                           "size": int(a.get("size") or 0)})
+        if not isinstance(a, dict) or not a.get("browser_download_url"):
+            continue
+        asset_id = int(a.get("id") or 0)
+        assets.append({"name": str(a.get("name") or ""),
+                       "url": str(a.get("browser_download_url") or ""),
+                       "size": int(a.get("size") or 0),
+                       "id": asset_id,
+                       "digest": str(a.get("digest") or ""),
+                       "api_url": update_asset_api_url(asset_id) if asset_id else ""})
     return {
         "version": tag,
         "name": str(data.get("name") or tag),
@@ -529,6 +589,9 @@ def http_post_text(url, form, source=None, encoding=None, timeout=None,
         form, encoding=form_encoding, errors="ignore").encode("ascii")
     wait_timeout = timeout or getattr(source, "timeout", None) or FETCH_TIMEOUT
     host = urllib.parse.urlparse(url).netloc
+    paused_err = _paused_error(url)
+    if paused_err is not None:
+        raise paused_err
     last_err = None
     for attempt in range(3):
         try:
@@ -546,10 +609,17 @@ def http_post_text(url, form, source=None, encoding=None, timeout=None,
             enc = encoding or (getattr(source, "encoding", None) if source else None) \
                   or _detect_encoding(raw)
             _note_host_result(host, True)
-            return raw.decode(enc, errors="ignore")
+            text = raw.decode(enc, errors="ignore")
+            _record_capture(url, text)
+            return text
         except Exception as e:
             last_err = e
             _note_host_result(host, False)
+            if isinstance(e, RateLimitError):
+                mark_host_rate_limited(host, e.retry_after, status=429)
+            elif is_access_denied(e):
+                mark_host_rate_limited(host, ACCESS_DENIED_PAUSE, status=e.status)
+                break
             if attempt < 2:
                 time.sleep(1.0 + attempt * 0.8)
     raise SourceError("搜索请求失败：%s%s" % (last_err, _ssl_failure_hint(last_err)))

@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.request
 from PySide6.QtCore import QThread, Signal
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from . import net, update
 from .net import RateLimitError, SourceError, check_for_update, is_access_denied
 from .settings import SETTINGS
 from .sources import BOOK_SOURCES, enabled_sources, get_source
@@ -131,10 +132,89 @@ class SearchAllThread(QThread):
                           float(AGGREGATE_SEARCH_TIMEOUT))
         self.done.emit()
 
-class SourceProbeThread(QThread):
-    """设置页的书源连通性测试：真跑一次搜索，验证抓取与解析都通。"""
+DIAG_KEEP_HTML = 8  # 诊断时最多保留最近几个 HTML 转储文件
 
-    done = Signal(str, bool)
+
+def _diag_home(src):
+    """诊断用的“首页”：默认 home；搬山人用当前阅读站而不是“回家的路”。"""
+    getter = getattr(src, "diag_home", None)
+    if callable(getter):
+        try:
+            url = getter()
+            if url:
+                return str(url)
+        except Exception:
+            pass
+    return str(getattr(src, "home", "") or "")
+
+
+def _prune_diag_files(folder, keep=DIAG_KEEP_HTML):
+    try:
+        files = [os.path.join(folder, n) for n in os.listdir(folder)
+                 if n.startswith("source_diag_") and n.endswith(".html")]
+    except OSError:
+        return
+    files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    for path in files[keep:]:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def dump_diag_html(key, captured):
+    """把诊断期间抓到的页面存到 logs/source_diag_<书源>_<时间>.html，方便比对站点改版。"""
+    from .logs import _log_folder
+    folder = _log_folder()
+    entries = [(u, t) for u, t in (captured or []) if t]
+    if not folder or not entries:
+        return ""
+    safe_key = re.sub(r"[^A-Za-z0-9_\-]", "_", str(key or "source"))
+    path = os.path.join(folder, "source_diag_%s_%s.html"
+                        % (safe_key, time.strftime("%Y%m%d_%H%M%S")))
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            for url, text in entries[-4:]:
+                f.write("<!-- %s -->\n" % url)
+                f.write(str(text)[:400000])
+                f.write("\n\n")
+    except OSError:
+        return ""
+    _prune_diag_files(folder)
+    return path
+
+
+def summarize_diag(steps, dump_path=""):
+    """把四步诊断结果压成一句话（写进 source_health）。
+
+    首页打不开不算不可用（搬山人的 home 是“回家的路”这类域名），
+    只有搜索/目录/正文任一失败才认为是书源不可用。
+    """
+    steps = steps or []
+    bad = [s for s in steps if not s.get("ok")]
+    hard = [s for s in bad if s.get("step") != "首页"]
+    if not steps:
+        text = "没有结果"
+    elif not bad:
+        text = "正常（%d 步通过）" % len(steps)
+    elif not hard:
+        text = "可用（%s 打不开，不影响搜索/目录/正文）" % "、".join(
+            s.get("step", "") for s in bad)
+    else:
+        text = "；".join("%s：%s" % (s.get("step", ""), s.get("msg", "")) for s in hard)
+    if dump_path:
+        text += "（HTML 已存 logs/%s）" % os.path.basename(dump_path)
+    return text[:160]
+
+
+class SourceDiagThread(QThread):
+    """单书源四步诊断：首页 → 搜索 → 目录 → 正文。
+
+    页面结构改版时，光看“搜索失败”不知道哪一环坏了；这里逐步回报，并把
+    抓到的 HTML 存到 logs/source_diag_*.html，方便直接比对选择器/正则。
+    """
+
+    done = Signal(bool, object, str)  # 可用 / 步骤列表 / HTML 转储路径
 
     def __init__(self, source, parent=None):
         super().__init__(parent)
@@ -144,20 +224,116 @@ class SourceProbeThread(QThread):
     def cancel(self):
         self._cancel = True
 
+    def _step(self, steps, name, ok, msg):
+        steps.append({"step": name, "ok": bool(ok), "msg": str(msg)})
+
     def run(self):
+        src = self.source
+        steps = []
+        net.start_capture()
         try:
+            ok = self._run_steps(src, steps)
+        except Exception as e:  # 诊断本身不该把界面带崩
+            self._step(steps, "诊断", False, "诊断过程出错：%s" % str(e)[:120])
+            ok = False
+        finally:
+            captured = net.stop_capture()
+        if self._cancel:
+            return
+        dump = ""
+        if not ok:
+            dump = dump_diag_html(getattr(src, "key", "source"), captured)
+        self.done.emit(bool(ok), steps, dump)
+
+    def _run_steps(self, src, steps):
+        keyword = getattr(src, "probe_keyword", "斗破苍穹")
+        home = _diag_home(src)
+        if home:
+            try:
+                html = net.http_get(home, source=src, use_cache=False, retries=0)
+                if self._cancel:
+                    return False
+                if len(html or "") >= 100:
+                    self._step(steps, "首页", True, "正常（%d KB）" % max(1, len(html) // 1024))
+                else:
+                    self._step(steps, "首页", False,
+                               "返回内容过短（%d 字节），可能是跳转页或验证页" % len(html or ""))
+            except Exception as e:
+                self._step(steps, "首页", False, str(e)[:140])
+        if self._cancel:
+            return False
+
+        hit = None
+        try:
+            page = src.search(keyword, 1)
             if self._cancel:
-                return
-            page = self.source.search(getattr(self.source, "probe_keyword", "斗破苍穹"), 1)
-            if self._cancel:
-                return
-            if page.hits:
-                self.done.emit("连接正常，返回 %d 条结果" % len(page.hits), True)
+                return False
+            hits = list(getattr(page, "hits", []) or [])
+            if hits:
+                hit = hits[0]
+                self._step(steps, "搜索", True, "返回 %d 条结果（%s）"
+                           % (len(hits), hit.title or ""))
             else:
-                self.done.emit("能连上，但没有搜到结果（可能站点无此书或正在限流）", True)
+                self._step(steps, "搜索", True,
+                           "能连上，但没有搜到结果（站点可能无此关键词或正在限流）")
         except Exception as e:
-            if not self._cancel:
-                self.done.emit("连接失败：%s" % e, False)
+            self._step(steps, "搜索", False, str(e)[:140])
+            return False
+        if hit is None:
+            return True  # 搜索通了但没结果：没法继续验证目录/正文
+
+        if getattr(src, "supports_direct_download", False):
+            # 整本文件型书源（知轩/奇书/天天）没有目录/章节页：验证书籍页能出下载链接即可
+            try:
+                info = src.book_info(getattr(hit, "url", "") or "")
+                file_url = str(getattr(info, "file_url", "") or "")
+                if file_url:
+                    self._step(steps, "书籍页", True,
+                               "找到整本下载链接（%s）" % os.path.basename(file_url)[:60])
+                else:
+                    self._step(steps, "书籍页", False, "没有解析到整本下载链接")
+                    return False
+            except Exception as e:
+                self._step(steps, "书籍页", False, str(e)[:140])
+                return False
+            return not self._cancel
+
+        chapters = []
+        try:
+            meta, chapters = src.toc(getattr(hit, "url", "") or "")
+            if self._cancel:
+                return False
+            chapters = list(chapters or [])
+            report = getattr(meta, "toc_report", None) or {}
+            note = summarize_report(report) if report.get("incomplete") else ""
+            if chapters:
+                self._step(steps, "目录", True, "共 %d 章%s"
+                           % (len(chapters), "（%s）" % note if note else ""))
+            else:
+                self._step(steps, "目录", False, "目录为空（站点结构可能已变化）")
+                return False
+        except Exception as e:
+            self._step(steps, "目录", False, str(e)[:140])
+            return False
+        if self._cancel:
+            return False
+
+        url = getattr(chapters[0], "url", "") or ""
+        try:
+            text = src.chapter_text(url) or ""
+            if self._cancel:
+                return False
+            body = (text or "").strip()
+            if len(body) >= 50:
+                self._step(steps, "正文", True, "正常（%d 字）" % len(body))
+            else:
+                self._step(steps, "正文", False,
+                           "正文过短（%d 字），可能是占位/验证页" % len(body))
+                return False
+        except Exception as e:
+            self._step(steps, "正文", False, str(e)[:140])
+            return False
+        return True
 
 class UpdateCheckThread(QThread):
     """后台查 GitHub 最新 Release，避免检查更新时卡住界面。"""
@@ -180,6 +356,36 @@ class UpdateCheckThread(QThread):
             return
         if not self._cancel:
             self.done.emit(True, info, "")
+
+class UpdateDownloadThread(QThread):
+    """后台下载 Release 更新包（进度按字节回报，可取消）。"""
+
+    progress = Signal(int, int)  # 已下载字节 / 总字节（总字节未知时为 0）
+    done = Signal(bool, str, str)  # 成功 / 本地文件路径 / 错误
+
+    def __init__(self, asset, dest, parent=None):
+        super().__init__(parent)
+        self.asset = dict(asset or {})
+        self.dest = str(dest)
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        try:
+            path = update.download_update_asset(
+                self.asset, self.dest,
+                progress=lambda done, total: self.progress.emit(int(done), int(total)),
+                cancel=lambda: self._cancel)
+        except Exception as e:
+            # 取消时也要回报，界面才能收尾（关进度框、允许下次再下载）
+            self.done.emit(False, "", str(e))
+            return
+        if self._cancel:
+            self.done.emit(False, "", "已取消下载更新包")
+            return
+        self.done.emit(True, path, "")
 
 def load_source_health():
     """读取各书源上次检测结果：{key: {ok, msg, time}}。"""
@@ -351,6 +557,8 @@ class DownloadThread(QThread):
                 return fut.result()
             except Exception as e:
                 fut = None
+                if is_access_denied(e):
+                    raise  # 403/451：站点明确拒绝，重试只会让封禁更久
                 if self._is_rate_limited(e):
                     limited_tries += 1
                     if limited_tries > self.rate_limit_retries:
@@ -497,6 +705,18 @@ class DownloadThread(QThread):
                         text = self._chapter_with_retry(
                             executor, chapter, next_index, total, fut)
                     except Exception as e:
+                        if is_access_denied(e):
+                            # 站点整站拒绝访问（403/451）：不是某一章的问题，别写占位也别跳章
+                            self.progress.emit(
+                                next_index, total,
+                                "站点拒绝访问，已保留断点：%s" % str(e)[:60])
+                            self.done.emit(
+                                False,
+                                "第 %d 章《%s》被站点拒绝访问：%s\n"
+                                "已保留断点（完成 %d/%d 章），等几分钟后再继续"
+                                % (next_index + 1, chapter.title, str(e)[:120],
+                                   next_index, total))
+                            return
                         consecutive_failures += 1
                         chapter_ok = False
                         self.failed_chapters.append(
@@ -984,6 +1204,8 @@ def scan_incomplete_downloads(folder):
             "limit": int(data.get("limit", 0) or 0),
             "total": int(data.get("total", 0) or 0),
             "next_index": int(data.get("next_index", 0) or 0),
+            "missing": len([e for e in (data.get("missing") or [])
+                            if isinstance(e, dict)]),
             "dest": dest,
             "folder": folder,
             "paths": paths,
