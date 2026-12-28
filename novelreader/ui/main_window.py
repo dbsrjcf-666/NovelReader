@@ -21,6 +21,7 @@ from ..themes import THEMES, compute_bg, compute_fg, theme_qss
 from ..threads import (
     SourceProbeAllThread, _orphan_qthread, load_source_health, save_source_health_item)
 from .detail_page import FirstRunDialog
+from .book_update_mixin import BookUpdateMixin
 from .shelf_mixin import ShelfMixin
 from .stealth_mixin import StealthMixin
 from .update_mixin import UpdateMixin
@@ -32,7 +33,7 @@ from ..utils import safe_key
 
 
 # ---- 以下代码从原单文件 online_reader.pyw 按功能拆分而来 ----
-class MainWindow(ShelfMixin, StealthMixin, UpdateMixin, QWidget):
+class MainWindow(ShelfMixin, StealthMixin, UpdateMixin, BookUpdateMixin, QWidget):
     global_toggle_signal = Signal()
     global_camo_signal = Signal()
 
@@ -351,8 +352,10 @@ class MainWindow(ShelfMixin, StealthMixin, UpdateMixin, QWidget):
         sp.category_renamed.connect(self.rename_shelf_category)
         sp.category_deleted.connect(self.delete_shelf_category)
         sp.clear_cache.connect(self.clear_shelf_cache)
+        sp.update_requested.connect(self.check_book_update)
         self.side_panel.detail_page.action_requested.connect(self._on_detail_start)
         self.side_panel.detail_page.back_requested.connect(self._on_detail_back)
+        self.side_panel.detail_page.update_requested.connect(self.check_book_update)
 
     def _apply_window_size(self, w, h):
         w = max(MIN_W, min(2560, w))
@@ -1411,6 +1414,7 @@ class MainWindow(ShelfMixin, StealthMixin, UpdateMixin, QWidget):
             ("搜索", self.show_search),
             ("添加书签", self.add_bookmark),
             ("保存阅读进度", self.save_progress),
+            ("更新本书后续章节", self.update_current_book),
             ("全屏切换", self.toggle_fullscreen),
             ("主题：日间", lambda: self.set_theme("day")),
             ("主题：夜间", lambda: self.set_theme("night")),
@@ -1666,7 +1670,7 @@ class MainWindow(ShelfMixin, StealthMixin, UpdateMixin, QWidget):
             self._flush_cfg_save()  # 防抖中的设置别丢
         self._stop_shelf_scan()
         self.side_panel.settings_page.stop_probe()
-        for attr in ("_probe_all_thread", "_update_dl_thread"):
+        for attr in ("_probe_all_thread", "_update_dl_thread", "_book_update_thread"):
             thread = getattr(self, attr, None)
             if thread is None:
                 continue

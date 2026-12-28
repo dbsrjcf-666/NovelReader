@@ -99,6 +99,7 @@ class ShelfPage(QWidget):
     category_changed = Signal(str, str)   # 书路径 / 新分类（空=未分类）
     category_renamed = Signal(str, str)   # 旧分类 / 新分类
     category_deleted = Signal(str)        # 被删除的分类
+    update_requested = Signal(str)        # 检查/更新连载后续章节（书路径）
     clear_cache = Signal()                # 清空扫描/封面缓存
     RESERVED_CATEGORY_NAMES = {"__all__", "__none__"}
 
@@ -453,6 +454,7 @@ class ShelfPage(QWidget):
         menu.addAction("分类管理…", self._manage_categories)
         menu.addSeparator()
         menu.addAction("打开书籍详情", lambda: self.open_book.emit(path))
+        menu.addAction("更新后续章节", lambda: self.update_requested.emit(path))
         menu.exec(self.list.viewport().mapToGlobal(pos))
 
     def _manage_categories(self):

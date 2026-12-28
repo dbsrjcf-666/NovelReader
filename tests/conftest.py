@@ -62,8 +62,8 @@ def nr():
     os.makedirs(os.environ["APPDATA"], exist_ok=True)
 
     import novelreader
-    from novelreader import (app, book, config, htmlutil, logs, models, net,
-                             paths, settings, themes, threads, toc_cache, utils)
+    from novelreader import (app, book, book_update, config, htmlutil, logs, models,
+                             net, paths, settings, themes, threads, toc_cache, utils)
     from novelreader import sources
     from novelreader.ui import (detail_page, main_window, net_search,
                                 settings_page, shelf_page, side_panel, widgets)
@@ -75,7 +75,8 @@ def nr():
     facade = _Facade([
         app, main_window, net_search, settings_page, shelf_page, side_panel,
         detail_page, widgets, threads, book, config, themes, utils, sources,
-        net, settings, paths, logs, models, htmlutil, toc_cache, novelreader,
+        net, settings, paths, logs, models, htmlutil, toc_cache, book_update,
+        novelreader,
     ])
     object.__setattr__(facade, "_TEST_TMP", tmp)
     yield facade

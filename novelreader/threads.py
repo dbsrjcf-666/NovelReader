@@ -12,6 +12,9 @@ import urllib.request
 from PySide6.QtCore import QThread, Signal
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from . import net, update
+from .book import find_txt_chapters
+from .book_update import (append_chapters_text, pick_search_hit, plan_new_chapters,
+                          read_header_chapter_count)
 from .net import RateLimitError, SourceError, check_for_update, is_access_denied
 from .settings import SETTINGS
 from .sources import BOOK_SOURCES, enabled_sources, get_source
@@ -848,7 +851,8 @@ class DownloadThread(QThread):
                 self.file_path, title=book_title,
                 author=meta.author or self.author,
                 intro=getattr(meta, "intro", ""), status=meta.status,
-                source_name=self.source.name, book_url=self.book_url)
+                source_name=self.source.name, book_url=self.book_url,
+                source_key=getattr(self.source, "key", ""))
             self._write_missing_sidecar(book_title)
             if self._missing:
                 summary = ("完成：共 %d 章，其中 %d 章下载失败已跳过"
@@ -1048,6 +1052,270 @@ class MissingFixThread(QThread):
             self.done.emit(True, "已补齐 %d 章缺失章节" % self.fixed)
 
 
+class BookUpdateThread(QThread):
+    """连载书增量更新：只抓线上新增的章节，追加到本地 TXT 末尾。
+
+    下载到一半失败/取消时已下的部分留在 <书>.update.part + <书>.update.json，
+    下次点更新会接着下（本地原文件在全部成功前不动）。
+    """
+
+    progress = Signal(int, int, str)  # 已完成 / 新增总数 / 说明
+    done = Signal(bool, str, int)     # 成功 / 说明 / 新增章节数（0 = 已是最新）
+
+    CHAPTER_RETRIES = 2
+
+    def __init__(self, file_path, source, book_url, parent=None, meta=None):
+        super().__init__(parent)
+        self.file_path = str(file_path)
+        self.source = source
+        self.book_url = str(book_url or "")
+        self.meta = dict(meta or {})
+        self._stop = False
+        self._saved = 0
+        self._found_url = ""
+        self.added = 0
+        self.header_delta = 0
+
+    def cancel(self):
+        self._stop = True
+
+    def part_paths(self):
+        return self.file_path + ".update.part", self.file_path + ".update.json"
+
+    def _wait(self, seconds):
+        """可取消的等待；返回 False 表示已被取消。"""
+        end = time.time() + max(0.0, float(seconds or 0.0))
+        while True:
+            if self._stop:
+                return False
+            left = end - time.time()
+            if left <= 0:
+                return True
+            time.sleep(min(0.25, left))
+
+    def _read_resume(self, part_path, resume_path, start, total):
+        if not os.path.isfile(part_path):
+            return None
+        try:
+            with open(resume_path, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        if (str(data.get("book_url") or "") != self.book_url
+                or int(data.get("start") or -1) != start
+                or int(data.get("total") or -1) != total):
+            return None
+        try:
+            nxt = int(data.get("next_index") or 0)
+        except Exception:
+            return None
+        if nxt < start or nxt > total:
+            return None
+        return nxt
+
+    def _save_resume(self, resume_path, start, total, next_index, title):
+        try:
+            tmp = resume_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"book_url": self.book_url,
+                           "source_key": getattr(self.source, "key", ""),
+                           "title": title, "start": start, "total": total,
+                           "next_index": next_index, "updated": time.time()}, f,
+                          ensure_ascii=False)
+            os.replace(tmp, resume_path)
+        except OSError:
+            pass
+
+    def _cleanup_parts(self):
+        part_path, resume_path = self.part_paths()
+        for p in (part_path, resume_path, resume_path + ".tmp",
+                  self.file_path + ".update.tmp"):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+
+    def _fetch_chapter(self, chapter, done, total_new):
+        """抓一章正文：429 等 Retry-After；403 立刻失败；普通错误重试。"""
+        last_err = None
+        for attempt in range(self.CHAPTER_RETRIES + 1):
+            if self._stop:
+                return None
+            try:
+                return self.source.chapter_text(chapter.url)
+            except RateLimitError as e:
+                last_err = e
+                wait = max(float(getattr(e, "retry_after", 0.0) or 0.0), 5.0)
+                if wait > 90:
+                    raise SourceError(
+                        "站点限制访问（HTTP 429），需等待约 %d 秒后再试" % int(wait))
+                self.progress.emit(
+                    done, total_new,
+                    "第 %d/%d 章被限流，等待 %d 秒后重试…"
+                    % (done + 1, total_new, int(wait)))
+                if not self._wait(wait):
+                    return None
+            except Exception as e:
+                last_err = e
+                if is_access_denied(e):
+                    raise SourceError("站点暂时拒绝访问（HTTP 403），请等几分钟后再试")
+                if attempt < self.CHAPTER_RETRIES:
+                    if not self._wait(2.0 + attempt * 2.0):
+                        return None
+        raise SourceError(str(last_err) if last_err else "抓取失败")
+
+    def _load_toc(self):
+        """抓最新目录；原书地址解析不了（站点改版/换地址）时按书名搜一次再试。"""
+        try:
+            return cached_toc(self.source, self.book_url, refresh=True)
+        except Exception as first_err:
+            title = str(self.meta.get("title") or "").strip()
+            if not title or not hasattr(self.source, "search"):
+                raise
+            self.progress.emit(0, 0, "原地址抓不到目录，按书名重新找这本书…")
+            try:
+                page = self.source.search(title, 1)
+            except Exception:
+                raise first_err
+            hit = pick_search_hit(getattr(page, "hits", None) or [], title,
+                                  str(self.meta.get("author") or ""))
+            new_url = str(getattr(hit, "url", "") or "")
+            if not hit or not new_url:
+                raise first_err
+            try:
+                meta, chapters, cached = cached_toc(self.source, new_url,
+                                                    refresh=True)
+            except Exception:
+                raise first_err
+            self.book_url = new_url
+            self._found_url = new_url
+            return meta, chapters, cached
+
+    def run(self):
+        try:
+            self._run()
+        except Exception as e:
+            if self._saved == 0:
+                self._cleanup_parts()  # 一章都没下成：别留空壳临时文件
+            self.done.emit(False, str(e), 0)
+
+    def _run(self):
+        part_path, resume_path = self.part_paths()
+        self.progress.emit(0, 0, "正在获取最新目录…")
+        meta, chapters, _from_cache = self._load_toc()
+        if self._found_url:
+            # 书源换了地址：把新地址写进 metadata，下次不用再搜一遍
+            try:
+                save_book_meta(self.file_path, book_url=self._found_url,
+                               source_name=self.source.name,
+                               source_key=getattr(self.source, "key", ""))
+            except Exception:
+                pass
+        chapters = list(chapters or [])
+        if not chapters:
+            raise SourceError("线上目录为空，无法更新")
+        total = len(chapters)
+        try:
+            with open(self.file_path, encoding="utf-8") as f:
+                text = f.read()
+        except UnicodeDecodeError:
+            raise SourceError("本地文件不是 UTF-8 编码，无法按章追加更新")
+        except Exception as e:
+            raise SourceError("读取本地文件失败：%s" % e)
+
+        local_titles = [t for t, _pos in find_txt_chapters(text)]
+        plan = plan_new_chapters(local_titles, [c.title for c in chapters],
+                                 read_header_chapter_count(text))
+        if plan.get("error"):
+            raise SourceError(plan["error"])
+        start = int(plan["start"])
+        title = str(getattr(meta, "title", "") or "")
+        if plan.get("up_to_date"):
+            self._cleanup_parts()
+            msg = ("已是最新：本地 %d 章 / 线上 %d 章"
+                   % (plan["local_count"], total))
+            if plan.get("note"):
+                msg += "（%s）" % plan["note"]
+            self.done.emit(True, msg, 0)
+            return
+
+        total_new = total - start
+        resume_next = self._read_resume(part_path, resume_path, start, total)
+        if resume_next is not None:
+            next_index = resume_next
+        else:
+            try:
+                with open(part_path, "w", encoding="utf-8"):
+                    pass
+            except OSError as e:
+                raise SourceError("无法写入临时文件：%s" % e)
+            next_index = start
+            self._save_resume(resume_path, start, total, start, title)
+        self.progress.emit(next_index - start, total_new,
+                           "发现 %d 个新章节，开始更新…" % total_new)
+
+        with open(part_path, "a", encoding="utf-8") as out:
+            for idx in range(next_index, total):
+                if self._stop:
+                    self.done.emit(False, "已取消更新，已更新 %d/%d 章；下次继续"
+                                   % (idx - start, total_new), 0)
+                    return
+                chapter = chapters[idx]
+                done = idx - start
+                self.progress.emit(done, total_new,
+                                   "正在更新：第 %d 章 %s" % (idx + 1, chapter.title))
+                body = self._fetch_chapter(chapter, done, total_new)
+                if body is None:
+                    if self._stop:
+                        self.done.emit(False, "已取消更新，已更新 %d/%d 章；下次继续"
+                                       % (done, total_new), 0)
+                        return
+                    raise SourceError("第 %d 章《%s》抓取被中断"
+                                      % (idx + 1, chapter.title))
+                out.write("%s\n\n%s\n\n" % (chapter.title, body))
+                out.flush()
+                self._saved += 1
+                self._save_resume(resume_path, start, total, idx + 1, title)
+                self.progress.emit(idx + 1 - start, total_new, chapter.title)
+
+        with open(part_path, encoding="utf-8") as f:
+            appended = f.read()
+        merged, self.header_delta = append_chapters_text(
+            text, appended, new_total=total)
+        tmp = self.file_path + ".update.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(merged)
+            os.replace(tmp, self.file_path)
+        except Exception as e:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            raise SourceError("写入书籍文件失败：%s" % e)
+        self._cleanup_parts()
+        self.added = total - start
+        try:
+            save_book_meta(
+                self.file_path, title=title,
+                author=str(getattr(meta, "author", "") or ""),
+                intro=str(getattr(meta, "intro", "") or ""),
+                status=str(getattr(meta, "status", "") or ""),
+                source_name=self.source.name, book_url=self.book_url,
+                source_key=getattr(self.source, "key", ""))
+        except Exception:
+            pass
+        self.done.emit(
+            True,
+            "已更新 %d 章：《%s》现在共 %d 章"
+            % (self.added, title or os.path.basename(self.file_path), total),
+            self.added)
+
+
 class BookInfoEnrichThread(QThread):
     """整本型书源搜索结果补抓：并发读取书籍页，回填 TXT 大小和状态。"""
 
@@ -1217,6 +1485,22 @@ def source_key_for_url(url):
             if shost and (host == shost or host.endswith("." + shost)):
                 return key
     return ""
+
+def source_for_book_url(book_url, meta=None):
+    """找出这本书来自哪个书源：优先 source_key，其次按域名、书源显示名匹配。"""
+    meta = meta if isinstance(meta, dict) else {}
+    key = str(meta.get("source_key") or "").strip()
+    if key and key in BOOK_SOURCES:
+        return BOOK_SOURCES[key]
+    key = source_key_for_url(book_url)
+    if key and key in BOOK_SOURCES:
+        return BOOK_SOURCES[key]
+    name = str(meta.get("source_name") or "").strip()
+    if name:
+        for src in BOOK_SOURCES.values():
+            if str(getattr(src, "name", "") or "") == name:
+                return src
+    return None
 
 def _read_json_file(path):
     try:

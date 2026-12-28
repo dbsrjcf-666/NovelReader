@@ -14,6 +14,7 @@ class BookDetailPage(QWidget):
 
     action_requested = Signal(str, object)  # 文件路径 / 章节位置（None=按进度继续）
     back_requested = Signal()
+    update_requested = Signal(str)  # 文件路径：检查/更新连载后续章节
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -92,7 +93,20 @@ class BookDetailPage(QWidget):
         self.start_btn.setMinimumHeight(30)
         self.start_btn.clicked.connect(lambda: self._start(None))
         self.start_btn.setVisible(False)
-        lay.addWidget(self.start_btn)
+
+        self.update_btn = QPushButton("更新章节")
+        self.update_btn.setMinimumHeight(30)
+        self.update_btn.setToolTip(
+            "去书源检查有没有新章节，只补下新增的部分并追加到本文件末尾；\n"
+            "本地已下载的章节不会重复下载")
+        self.update_btn.setVisible(False)
+        self.update_btn.clicked.connect(self._request_update)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        btn_row.addWidget(self.update_btn)
+        btn_row.addWidget(self.start_btn, 1)
+        lay.addLayout(btn_row)
 
         self.toc_list.itemDoubleClicked.connect(self._start_chapter)
         self.toc_list.itemClicked.connect(self._on_chapter_selected)
@@ -171,6 +185,30 @@ class BookDetailPage(QWidget):
         else:
             self.start_btn.setText("继续阅读" if has_progress else "开始阅读")
         self.start_btn.setVisible(True)
+
+        has_source = bool(self.meta.get("book_url"))
+        self.update_btn.setVisible(has_source)
+        self.update_btn.setEnabled(True)
+        self.update_btn.setText("更新章节")
+        if has_source:
+            source_name = str(self.meta.get("source_name") or "").strip()
+            self.update_btn.setToolTip(
+                "去书源%s检查有没有新章节，只补下新增的部分并追加到本文件末尾；\n"
+                "本地已下载的章节不会重复下载"
+                % ("（%s）" % source_name if source_name else ""))
+
+    def set_update_busy(self, busy, text=None):
+        """更新检查/下载期间锁住「更新章节」按钮并改文案。"""
+        if busy:
+            self.update_btn.setEnabled(False)
+            self.update_btn.setText(text or "更新中…")
+        else:
+            self.update_btn.setEnabled(True)
+            self.update_btn.setText("更新章节")
+
+    def _request_update(self):
+        if self.path:
+            self.update_requested.emit(self.path)
 
     def _filter_toc(self, text, select_idx=None):
         if self.book is None:

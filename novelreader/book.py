@@ -12,6 +12,28 @@ from html.parser import HTMLParser
 from .utils import read_text_file
 
 # ---- 以下代码从原单文件 online_reader.pyw 按功能拆分而来 ----
+TXT_CHAPTER_PATTERN = re.compile(
+    r"^\s*(?:正文\s*)?"
+    r"(?:第\s*[0-9０-９零一二三四五六七八九十百千万两]+\s*[章节回卷部篇集]"
+    r"|(?:序章|楔子|引子|前言|后记|尾声|番外)(?=\s|[：:、.]|$)"
+    r"|Chapter\s+\d+)"
+    r"[^\n]{0,80}\s*$",
+    re.IGNORECASE,
+)
+
+
+def find_txt_chapters(text):
+    """按章节标题规则找出 [(标题, 起始位置), ...]（Book 解析和增量更新共用）。"""
+    out = []
+    pos = 0
+    for line in (text or "").splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped and len(stripped) < 92 and TXT_CHAPTER_PATTERN.match(stripped):
+            out.append((stripped, pos))
+        pos += len(line)
+    return out
+
+
 class _TextExtractor(HTMLParser):
     BLOCK = {
         "p", "div", "br", "h1", "h2", "h3", "h4", "h5", "h6",
@@ -129,20 +151,7 @@ class Book:
         text = read_text_file(path, encoding)
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         self.text = text
-        pattern = re.compile(
-            r"^\s*(?:正文\s*)?"
-            r"(?:第\s*[0-9０-９零一二三四五六七八九十百千万两]+\s*[章节回卷部篇集]"
-            r"|(?:序章|楔子|引子|前言|后记|尾声|番外)(?=\s|[：:、.]|$)"
-            r"|Chapter\s+\d+)"
-            r"[^\n]{0,80}\s*$",
-            re.IGNORECASE,
-        )
-        pos = 0
-        for line in text.splitlines(keepends=True):
-            stripped = line.strip()
-            if stripped and len(stripped) < 92 and pattern.match(stripped):
-                self.chapters.append((stripped, pos))
-            pos += len(line)
+        self.chapters.extend(find_txt_chapters(text))
 
     def _load_epub(self, path):
         with zipfile.ZipFile(path) as z:
