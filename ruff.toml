@@ -1,0 +1,8 @@
+# ruff 静态检查配置（pyflakes: F + pycodestyle: E/W）
+# E501（行太长）关闭：Qt 导入行和不少中文字符串本来就比较长。
+target-version = "py310"
+line-length = 120
+
+[lint]
+select = ["E", "F", "W"]
+ignore = ["E501"]

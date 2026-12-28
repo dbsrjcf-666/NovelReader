@@ -16,6 +16,7 @@ from .net import RateLimitError, SourceError, check_for_update, is_access_denied
 from .settings import SETTINGS
 from .sources import BOOK_SOURCES, enabled_sources, get_source
 from .sources.toccheck import summarize_report
+from .toc_cache import cached_toc
 from .utils import _load_shelf_cache, _save_shelf_cache, book_meta_path, cached_cover_png, load_book_meta, parse_book_info, safe_key, save_book_meta, scan_shelf_files
 
 # ---- 以下代码从原单文件 online_reader.pyw 按功能拆分而来 ----
@@ -300,7 +301,9 @@ class SourceDiagThread(QThread):
 
         chapters = []
         try:
-            meta, chapters = src.toc(getattr(hit, "url", "") or "")
+            # 诊断要验证“现在站点解析得对不对”，必须绕过目录缓存
+            meta, chapters, _cached = cached_toc(
+                src, getattr(hit, "url", "") or "", refresh=True)
             if self._cancel:
                 return False
             chapters = list(chapters or [])
@@ -334,6 +337,37 @@ class SourceDiagThread(QThread):
             self._step(steps, "正文", False, str(e)[:140])
             return False
         return True
+
+class TocRefreshThread(QThread):
+    """网络搜书「刷新目录」：绕过目录缓存重抓一次，并把新目录写回缓存。"""
+
+    done = Signal(bool, str, int, str)  # 成功 / 书名 / 章数 / 说明（失败原因或自检提示）
+
+    def __init__(self, source, book_url, parent=None):
+        super().__init__(parent)
+        self.source = source
+        self.book_url = str(book_url or "")
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        try:
+            meta, chapters, _from_cache = cached_toc(self.source, self.book_url,
+                                                     refresh=True)
+        except Exception as e:
+            if not self._cancel:
+                self.done.emit(False, "", 0, str(e))
+            return
+        if self._cancel:
+            return
+        title = str(getattr(meta, "title", "") or "")
+        note = ""
+        report = getattr(meta, "toc_report", None) or {}
+        if report.get("incomplete"):
+            note = summarize_report(report)
+        self.done.emit(True, title, len(chapters or []), note)
 
 class UpdateCheckThread(QThread):
     """后台查 GitHub 最新 Release，避免检查更新时卡住界面。"""
@@ -606,7 +640,10 @@ class DownloadThread(QThread):
         resume_ready = False  # 断点清单是否已建立（之后异常/取消时才会补写）
         try:
             self.progress.emit(0, 0, "正在解析目录…")
-            meta, chapters = self.source.toc(self.book_url)
+            meta, chapters, toc_cached = cached_toc(self.source, self.book_url)
+            if toc_cached:
+                self.progress.emit(0, 0, "目录来自缓存（共 %d 章），直接开始下载…"
+                                   % len(chapters or []))
             toc_note = ""
             report = getattr(meta, "toc_report", None) or {}
             if report.get("incomplete"):

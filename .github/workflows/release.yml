@@ -27,8 +27,8 @@ jobs:
           python -m pip install -r requirements-dev.txt
           python -m pip install pyinstaller
 
-      - name: Static check (pyflakes)
-        run: python -m pyflakes novelreader
+      - name: Static check (ruff)
+        run: python -m ruff check novelreader tests
 
       - name: Run tests
         run: python -m pytest

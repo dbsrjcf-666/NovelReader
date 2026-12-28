@@ -64,7 +64,10 @@ def fake_sources(nr):
 
 def test_source_config_template_and_defaults(nr, clean_settings):
     path = nr.source_config_path()
-    norm = lambda p: os.path.normcase(os.path.normpath(p))
+
+    def norm(p):
+        return os.path.normcase(os.path.normpath(p))
+
     assert norm(path).startswith(norm(nr._TEST_TMP))
     if os.path.exists(path):
         os.remove(path)

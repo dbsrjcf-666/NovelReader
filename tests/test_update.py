@@ -7,7 +7,7 @@ from PySide6.QtCore import QUrl
 from conftest import pump
 
 import novelreader.net as net_mod
-import novelreader.ui.main_window as mw_mod
+import novelreader.ui.update_mixin as um_mod
 
 
 def _release(tag, notes="", assets=None):
@@ -174,8 +174,8 @@ class _FakeServices:
 def test_update_checked_new_version_offers_download_and_page(nr, app, window, monkeypatch):
     """有新版本且有附件：先给“下载新版本”，也给“打开下载页”兜底。"""
     _FakeServices.opened = []
-    monkeypatch.setattr(mw_mod, "QDesktopServices", _FakeServices)
-    monkeypatch.setattr(mw_mod, "QMessageBox", _FakeBox)
+    monkeypatch.setattr(um_mod, "QDesktopServices", _FakeServices)
+    monkeypatch.setattr(um_mod, "QMessageBox", _FakeBox)
     started = []
     monkeypatch.setattr(window, "_start_update_download",
                         lambda info, asset: started.append((info, asset)))
@@ -207,8 +207,8 @@ def test_update_checked_new_version_offers_download_and_page(nr, app, window, mo
 
 def test_update_checked_without_assets_only_offers_page(nr, app, window, monkeypatch):
     _FakeServices.opened = []
-    monkeypatch.setattr(mw_mod, "QDesktopServices", _FakeServices)
-    monkeypatch.setattr(mw_mod, "QMessageBox", _FakeBox)
+    monkeypatch.setattr(um_mod, "QDesktopServices", _FakeServices)
+    monkeypatch.setattr(um_mod, "QMessageBox", _FakeBox)
     info = {"version": "v9.9.9", "notes": "", "url": "https://example.com/rel",
             "assets": []}
     nr.SETTINGS.remove("app/last_update_prompted")
@@ -221,14 +221,14 @@ def test_update_checked_without_assets_only_offers_page(nr, app, window, monkeyp
 def test_update_check_failure_offers_releases_page(nr, app, window, monkeypatch):
     """检查更新失败（例如 api.github.com 连不上）：给一个明确的“打开 Releases 页面”入口。"""
     _FakeServices.opened = []
-    monkeypatch.setattr(mw_mod, "QDesktopServices", _FakeServices)
-    monkeypatch.setattr(mw_mod, "QMessageBox", _FakeBox)
+    monkeypatch.setattr(um_mod, "QDesktopServices", _FakeServices)
+    monkeypatch.setattr(um_mod, "QMessageBox", _FakeBox)
     _FakeBox.pick = 0  # 点“打开 Releases 页面”
     window._on_update_checked(False, None, "请求超时", silent=False)
     box = _FakeBox.instance
     assert box.texts() == ["打开 Releases 页面", "关闭"]
     assert "请求超时" in box.info and "Releases" in box.info
-    assert _FakeServices.opened == [mw_mod.UPDATE_RELEASES_URL]
+    assert _FakeServices.opened == [um_mod.UPDATE_RELEASES_URL]
 
     _FakeServices.opened.clear()
     _FakeBox.pick = 1  # 点“关闭”：不打开任何链接
@@ -612,9 +612,9 @@ def test_update_download_thread_reports_done(nr, app, tmp_path, monkeypatch):
 
 def test_download_done_prompts_install_and_opens_folder(nr, app, window, tmp_path, monkeypatch):
     """下载完成 → 提示“立即替换并重启 / 打开所在文件夹”；源码运行时不提供替换。"""
-    monkeypatch.setattr(mw_mod, "QMessageBox", _FakeBox)
+    monkeypatch.setattr(um_mod, "QMessageBox", _FakeBox)
     _FakeServices.opened = []
-    monkeypatch.setattr(mw_mod, "QDesktopServices", _FakeServices)
+    monkeypatch.setattr(um_mod, "QDesktopServices", _FakeServices)
     window._update_dl_info = {"version": "v9.9.9"}
     path = tmp_path / "NovelReader-Portable.exe"
     path.write_bytes(b"x")
@@ -626,8 +626,8 @@ def test_download_done_prompts_install_and_opens_folder(nr, app, window, tmp_pat
 
 
 def test_download_done_install_when_frozen(nr, app, window, tmp_path, monkeypatch):
-    monkeypatch.setattr(mw_mod, "QMessageBox", _FakeBox)
-    monkeypatch.setattr(mw_mod.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(um_mod, "QMessageBox", _FakeBox)
+    monkeypatch.setattr(um_mod.sys, "frozen", True, raising=False)
     installed = []
     monkeypatch.setattr(window, "_install_update", lambda path: installed.append(path))
     window._update_dl_info = {"version": "v9.9.9"}
@@ -640,7 +640,7 @@ def test_download_done_install_when_frozen(nr, app, window, tmp_path, monkeypatc
 def test_download_failed_shows_warning_but_cancel_is_silent(nr, app, window, monkeypatch):
     warnings = []
     _FakeBox.warning = staticmethod(lambda *a, **k: warnings.append(a))
-    monkeypatch.setattr(mw_mod, "QMessageBox", _FakeBox)
+    monkeypatch.setattr(um_mod, "QMessageBox", _FakeBox)
     window._on_update_dl_done(False, "", "HTTP 503")
     assert len(warnings) == 1 and "503" in warnings[0][2]
     window._on_update_dl_done(False, "", "已取消下载更新包")
@@ -668,7 +668,7 @@ def test_update_download_thread_cancel_reports_done(nr, app, tmp_path, monkeypat
 def test_install_update_flushes_settings_then_restarts(nr, app, window, tmp_path, monkeypatch):
     """替换后必须“先关窗口落盘 → 放掉单实例锁 → 再启动新进程”，否则新进程会误以为已有实例。"""
     calls = []
-    monkeypatch.setattr(mw_mod, "replace_executable",
+    monkeypatch.setattr(um_mod, "replace_executable",
                         lambda src, target: calls.append(("replace", src, target)) or target + ".old")
 
     class _FakeProcess:
@@ -677,7 +677,7 @@ def test_install_update_flushes_settings_then_restarts(nr, app, window, tmp_path
             calls.append(("start", program))
             return True
 
-    monkeypatch.setattr(mw_mod, "QProcess", _FakeProcess)
+    monkeypatch.setattr(um_mod, "QProcess", _FakeProcess)
 
     class _FakeGuard:
         closed = False
@@ -696,12 +696,12 @@ def test_install_update_flushes_settings_then_restarts(nr, app, window, tmp_path
 
     monkeypatch.setattr(window, "close", spy_close)
     quit_calls = []
-    monkeypatch.setattr(mw_mod.QApplication, "quit",
+    monkeypatch.setattr(um_mod.QApplication, "quit",
                         staticmethod(lambda *a: quit_calls.append(True)))
     window._install_update(str(tmp_path / "new.exe"))
     kinds = [c[0] for c in calls]
     assert kinds == ["replace", "close", "unlock", "start"], kinds
-    assert calls[3][1] == mw_mod.sys.executable
+    assert calls[3][1] == um_mod.sys.executable
     assert guard.closed is True
     assert quit_calls == [True]
 

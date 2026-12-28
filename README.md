@@ -23,8 +23,10 @@
 
 **网络搜书**
 - 内置 10 个书源，支持单书源搜索与 **“全部书源（聚合）”** 并发搜索：结果按书名 + 作者合并去重，显示各书源耗时 / 失败原因
+- 搜索历史：搜索框记住最近 20 个关键词（下拉可选、自动去重），「清空历史」一键清掉；记录保存在设置里
 - 书源镜像域名自动匹配：主域名失败自动换镜像并记住可用的域名，站点换域名不必等发版
 - 书源配置外置在 `%APPDATA%\MinimalReader\sources.json`，可改域名、加镜像、停用书源
+- 目录缓存：按「书源 + 书籍地址」把章节目录缓存到 `%APPDATA%\MinimalReader\toc_cache\`（7 天有效），重新下载 / 断点恢复不用再等慢站解析目录；目录自检判定不完整的目录不会进缓存；网络搜书里选中一本点「刷新目录」可强制重抓并显示章数（书架「清空缓存」也会清掉它）
 - 整本下载：逐章抓取、断点续传、多任务队列、失败章节重试、未完成下载恢复
 - 下载可靠性：目录完整性自检（空目录 / 与站点声明章数不符 / 缺章跳号 / 重复地址）、单章反复失败自动跳过并写入 `【缺失#N：标题】` 占位、生成 `<书名>.missing.json` 缺失清单，事后可一键「补下缺失章节」原地补齐
 - 反爬与容错：429 按 `Retry-After` 自动等待并调整请求间隔；403 / 451 判为站点拦截时先尝试切换 IPv4 / IPv6 地址族（部分站点只对 IPv4 出口返回 403），仍失败则暂停该域名 2 分钟并如实报错；冷却对所有书源统一生效（冷却中的域名直接快速失败，不会再打网络）；5xx（500 / 502 / 503 / 504）指数退避重试；换过的地址族偏好会记在 `settings.json`（`net/host_family`），重启后首个请求直接用可用地址族，不用再撞一次 403
@@ -70,10 +72,11 @@ python -m venv .venv
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-.\.venv\Scripts\python.exe -m pyflakes novelreader
+.\.venv\Scripts\python.exe -m ruff check novelreader tests
 .\.venv\Scripts\python.exe -m pytest
 ```
 
+静态检查用 ruff（`ruff.toml`：E/F/W 规则，忽略 E501），CI 里同样跑 `ruff check novelreader tests`。
 测试以 Qt 离屏模式运行，用临时配置文件和临时 APPDATA，不会碰真实设置，也不需要联网。
 
 ## 打包成 exe
@@ -136,7 +139,7 @@ python -m venv .venv
 | 内容 | 位置 |
 |---|---|
 | 设置项（字体、主题、书源、进度等） | `%APPDATA%\MinimalReader\settings.json`（v1.3.0 起；首次启动自动从旧注册表迁移） |
-| 缓存、封面、日志、书源配置 | `%APPDATA%\MinimalReader` |
+| 缓存、封面、目录缓存（`toc_cache`）、日志、书源配置 | `%APPDATA%\MinimalReader` |
 | 默认书架 / 下载目录 | `文档\NovelReader`（可在设置里修改） |
 
 ## 目录结构
@@ -160,11 +163,15 @@ novelreader/               主程序包
   themes.py                主题配色、亮度/纯净度计算与全局 QSS
   utils.py                 文件名 / 元数据 / 封面 / 编码等工具
   book.py                  Book：TXT / EPUB 解析、章节识别与渲染分段
-  threads.py               后台线程（搜索 / 下载 / 书源诊断 / 更新检查）与断点扫描
-  update.py                更新包下载、SHA-256 校验、替换可执行文件
+  threads.py               后台线程（搜索 / 下载 / 书源诊断 / 刷新目录 / 更新检查）与断点扫描
+  toc_cache.py             目录（TOC）持久化缓存（7 天 TTL、损坏/过期自动清理）
+  update.py                更新包多下载源（官方 + 国内镜像）、SHA-256 校验、替换可执行文件
   hotkeys.py               全局快捷键（keyboard 可选依赖）
   ui/
-    main_window.py         主窗口（阅读、隐身、纯净模式、书架联动、更新提示）
+    main_window.py         主窗口（阅读、快捷键、纯净模式、断点/书签/进度等）
+    update_mixin.py        主窗口的更新流程（检查 / 下载 / 校验替换）
+    stealth_mixin.py       主窗口的隐身 / 悬停显隐 / 老板键显示切换
+    shelf_mixin.py         主窗口的书架联动（扫描 / 分类 / 清缓存）
     widgets.py             通用控件（阅读视图、悬浮栏、搜索栏、命令面板等）
     settings_page.py       设置页
     shelf_page.py          书架页 + 分类管理
@@ -177,7 +184,8 @@ NovelReader.manifest       Windows 清单：PerMonitorV2 DPI 感知 + 长路径
 build_exe.bat              一键打包两个版本
 app_icon.ico / splash.png  图标与启动闪屏
 requirements.txt           运行依赖
-requirements-dev.txt       开发依赖（pytest、pyflakes）
+requirements-dev.txt       开发依赖（pytest、ruff）
+ruff.toml                  静态检查配置（E/F/W 规则，忽略 E501）
 pytest.ini / tests/        回归测试（离屏 Qt，不联网、不写真实配置）
 .github/workflows/         GitHub Actions：ci.yml（测试）与 release.yml（打标签自动发布）
 novel_reader.pyw           早期版本（历史存档，不参与构建）

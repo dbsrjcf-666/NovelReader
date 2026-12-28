@@ -1,16 +1,56 @@
 """网络搜书对话框（搜索、聚合、下载队列、断点恢复）。"""
 
+import json
 import os
 import re
 import time
 from PySide6.QtCore import QEvent, QTimer, QUrl, Qt
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QAbstractItemView, QComboBox, QDialog, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QProgressBar, QPushButton, QSizePolicy, QSpinBox, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QAbstractItemView, QComboBox, QDialog, QGroupBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMessageBox, QProgressBar, QPushButton, QSizePolicy, QSpinBox, QTabWidget, QVBoxLayout, QWidget
 from ..paths import default_shelf_dir
 from ..settings import SETTINGS
 from ..sources import BOOK_SOURCES, enabled_sources, get_source, source_short_name
-from ..threads import AGGREGATE_KEY, BookInfoEnrichThread, DownloadThread, FileDownloadThread, MissingFixThread, SearchAllThread, SearchThread, _orphan_qthread, _orphan_threads, load_source_health, remove_incomplete_download, scan_incomplete_downloads, source_key_for_url
+from ..threads import AGGREGATE_KEY, BookInfoEnrichThread, DownloadThread, FileDownloadThread, MissingFixThread, SearchAllThread, SearchThread, TocRefreshThread, _orphan_qthread, _orphan_threads, load_source_health, remove_incomplete_download, scan_incomplete_downloads, source_key_for_url
 from ..utils import safe_filename
+
+SEARCH_HISTORY_KEY = "search/history"  # settings.json：最近搜索过的关键词（JSON 数组）
+SEARCH_HISTORY_MAX = 20
+
+
+def load_search_history():
+    """读取搜索历史（最近在前，去重，最多 SEARCH_HISTORY_MAX 条）。"""
+    try:
+        raw = SETTINGS.value(SEARCH_HISTORY_KEY, "", type=str)
+        data = json.loads(raw) if raw else []
+    except Exception:
+        data = []
+    out = []
+    for item in data if isinstance(data, list) else []:
+        text = str(item or "").strip()
+        if text and text not in out:
+            out.append(text)
+    return out[:SEARCH_HISTORY_MAX]
+
+
+def remember_search(keyword):
+    """记下这次的关键词（放到最前、去重、最多 20 条），返回更新后的历史。"""
+    text = str(keyword or "").strip()
+    items = load_search_history()
+    if not text:
+        return items
+    items = ([text] + [k for k in items if k != text])[:SEARCH_HISTORY_MAX]
+    try:
+        SETTINGS.setValue(SEARCH_HISTORY_KEY, json.dumps(items, ensure_ascii=False))
+    except Exception:
+        pass
+    return items
+
+
+def clear_search_history():
+    try:
+        SETTINGS.remove(SEARCH_HISTORY_KEY)
+    except Exception:
+        pass
 
 # ---- 以下代码从原单文件 online_reader.pyw 按功能拆分而来 ----
 class OnlineSearchDialog(QDialog):
@@ -32,6 +72,8 @@ class OnlineSearchDialog(QDialog):
         self._agg_results = {}  # key -> (ok, SearchPage|None, msg, elapsed)
         self.download_thread = None
         self._missing_thread = None
+        self._toc_thread = None
+        self._toc_row = -1
         self._download_path = ""
         self._pending_notices = []
         self._direct_mode = False
@@ -80,13 +122,24 @@ class OnlineSearchDialog(QDialog):
         self.source_combo.setMinimumWidth(150)
         row.addWidget(self.source_combo)
 
-        self.edit = QLineEdit()
-        self.edit.setPlaceholderText("输入书名或作者，回车搜索")
-        row.addWidget(self.edit, 1)
+        # 可编辑下拉框：输入框 + 最近搜索历史（最多 20 条，保存在 settings 里）
+        self.keyword_combo = QComboBox()
+        self.keyword_combo.setEditable(True)
+        self.keyword_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.keyword_combo.setToolTip("输入书名或作者，回车搜索；下拉可选最近搜索过的关键词")
+        self.keyword_combo.lineEdit().setPlaceholderText("输入书名或作者，回车搜索")
+        self.edit = self.keyword_combo.lineEdit()  # 别名：沿用按输入框操作的代码
+        row.addWidget(self.keyword_combo, 1)
 
         self.search_btn = QPushButton("搜索")
         row.addWidget(self.search_btn)
+
+        self.history_btn = QPushButton("清空历史")
+        self.history_btn.setToolTip("清空搜索历史（最近 20 条记录保存在设置里）")
+        self.history_btn.clicked.connect(self._clear_search_history)
+        row.addWidget(self.history_btn)
         lay.addLayout(row)
+        self._refresh_history_combo()
 
         # 翻页
         page_row = QHBoxLayout()
@@ -122,6 +175,12 @@ class OnlineSearchDialog(QDialog):
         self.limit_spin.setSuffix(" 章")
         self.limit_spin.setToolTip("0 表示下载全部章节；可先下 20 章试读")
         dl_row.addWidget(self.limit_spin)
+        self.toc_btn = QPushButton("刷新目录")
+        self.toc_btn.setToolTip(
+            "重新抓取选中这本书的章节目录并更新缓存（7 天有效）；\n"
+            "平时下载/续传会直接用缓存目录，不用再等慢站解析目录")
+        self.toc_btn.setEnabled(False)
+        dl_row.addWidget(self.toc_btn)
         self.download_btn = QPushButton("下载选中小说并加入书架")
         self.download_btn.setToolTip("可多选；已经有一本在下载时会自动加入队列")
         self.download_btn.setEnabled(False)
@@ -211,6 +270,7 @@ class OnlineSearchDialog(QDialog):
         self.next_btn.clicked.connect(lambda: self.do_search(self.page + 1))
         self.list.itemSelectionChanged.connect(self._on_selection)
         self.list.itemDoubleClicked.connect(lambda _item: self.do_download())
+        self.toc_btn.clicked.connect(self._refresh_toc)
         self.download_btn.clicked.connect(self.do_download)
         self.cancel_btn.clicked.connect(self.cancel_download)
         self.min_btn.clicked.connect(self.showMinimized)
@@ -243,12 +303,93 @@ class OnlineSearchDialog(QDialog):
     def _search_running(self):
         return self.search_thread is not None or self.search_all_thread is not None
 
+    # ---- 搜索历史 ----
+
+    def _refresh_history_combo(self):
+        """把历史关键词刷进下拉框，同时保留输入框里正在输入的文字。"""
+        items = load_search_history()
+        text = self.edit.text()
+        self.keyword_combo.blockSignals(True)
+        self.keyword_combo.clear()
+        self.keyword_combo.addItems(items)
+        self.keyword_combo.setCurrentIndex(-1)
+        self.keyword_combo.setEditText(text)
+        self.keyword_combo.blockSignals(False)
+        self.history_btn.setEnabled(bool(items))
+
+    def _remember_keyword(self, keyword):
+        items = remember_search(keyword)
+        self._refresh_history_combo()
+        self.history_btn.setEnabled(bool(items))
+
+    def _clear_search_history(self):
+        clear_search_history()
+        self._refresh_history_combo()
+
     def _source_for_hit(self, hit):
         """结果条目所属的书源（聚合搜索时每条结果来自不同书源）。"""
         key = getattr(hit, "source_key", "") or self.source_combo.currentData()
         if key == AGGREGATE_KEY:
             key = "bqg9"
         return get_source(key)
+
+    # ---- 刷新目录（跳过目录缓存重抓一份，下次下载直接用） ----
+
+    def _update_toc_button(self):
+        rows = self._selected_rows()
+        ok = len(rows) == 1 and self._toc_thread is None and not self._search_running()
+        if ok:
+            src = self._source_for_hit(self.hits[rows[0]])
+            ok = not getattr(src, "supports_direct_download", False)
+        self.toc_btn.setEnabled(bool(ok))
+
+    def _refresh_toc(self):
+        if self._toc_thread is not None:
+            return
+        rows = self._selected_rows()
+        if len(rows) != 1 or not self.hits:
+            return
+        row = rows[0]
+        hit = self.hits[row]
+        src = self._source_for_hit(hit)
+        if getattr(src, "supports_direct_download", False):
+            self.prog_label.setText("%s 是整本文件型书源，没有章节目录可刷新" % src.name)
+            return
+        self._toc_row = row
+        self.toc_btn.setEnabled(False)
+        self.toc_btn.setText("刷新中…")
+        self.prog_label.setText("正在刷新目录：《%s》…" % (hit.title or ""))
+        thread = TocRefreshThread(src, getattr(hit, "url", "") or "", self)
+        thread.done.connect(self._on_toc_refresh_done)
+        self._toc_thread = thread
+        thread.start()
+
+    def _on_toc_refresh_done(self, ok, title, count, message):
+        thread = self._toc_thread
+        self._toc_thread = None
+        if thread is not None:
+            try:
+                thread.wait(500)
+            except Exception:
+                pass
+        self.toc_btn.setText("刷新目录")
+        if ok:
+            row = self._toc_row
+            if 0 <= row < len(self.hits):
+                hit = self.hits[row]
+                hit.extra["chapters"] = int(count)
+                item = self.list.item(row)
+                if item is not None:
+                    item.setText(self._hit_row_text(hit))
+                    item.setToolTip(self._hit_tooltip(hit))
+            text = ("目录已刷新：《%s》共 %d 章（已缓存，下载时直接用）"
+                    % (title or "未命名", int(count)))
+            if message:
+                text += "；目录自检：%s" % message
+            self.prog_label.setText(text)
+        else:
+            self.prog_label.setText("刷新目录失败：%s" % message)
+        self._update_toc_button()
 
     def _cancel_aggregate(self):
         t = self.search_all_thread
@@ -289,6 +430,7 @@ class OnlineSearchDialog(QDialog):
             self.limit_spin.setEnabled(not direct)
             self.limit_spin.setSpecialValueText("整本" if direct else "全部")
         self._update_download_button()
+        self._update_toc_button()
 
     def _selected_rows(self):
         rows = sorted(self.list.row(it) for it in self.list.selectedItems())
@@ -302,6 +444,7 @@ class OnlineSearchDialog(QDialog):
         rows = self._selected_rows()
         self.download_btn.setEnabled(bool(rows) and not self._search_running())
         self._update_download_button()
+        self._update_toc_button()
 
     def _update_download_button(self):
         rows = self._selected_rows()
@@ -617,6 +760,9 @@ class OnlineSearchDialog(QDialog):
             parts.append(hit.status)
         if hit.size:
             parts.append(hit.size)
+        chapters = hit.extra.get("chapters") if isinstance(hit.extra, dict) else None
+        if chapters:
+            parts.append("%s章" % chapters)
         return "   ·   ".join(parts)
 
     def _hit_tooltip(self, hit):
@@ -632,6 +778,9 @@ class OnlineSearchDialog(QDialog):
             lines.append("状态：%s" % hit.status)
         if hit.size:
             lines.append("TXT 大小：%s" % hit.size)
+        chapters = hit.extra.get("chapters") if isinstance(hit.extra, dict) else None
+        if chapters:
+            lines.append("目录：%s 章（已缓存）" % chapters)
         if hit.latest:
             lines.append("最新章节：%s" % hit.latest)
         lines.append(hit.url)
@@ -644,6 +793,7 @@ class OnlineSearchDialog(QDialog):
             item.setData(Qt.UserRole, row)
             item.setToolTip(self._hit_tooltip(hit))
             self.list.addItem(item)
+        self._update_toc_button()
         if self._is_aggregate():
             self.page_label.setText("聚合（仅第一页）")
             self.prev_btn.setEnabled(False)
@@ -663,6 +813,8 @@ class OnlineSearchDialog(QDialog):
             return
         if self._search_running():
             return
+        if int(page) == 1:
+            self._remember_keyword(keyword)
 
         self.page = int(page)
         self.hits = []
@@ -1155,6 +1307,14 @@ class OnlineSearchDialog(QDialog):
             self.search_thread = None
             _orphan_qthread(t, 800)
         self._cancel_aggregate()
+        if self._toc_thread is not None:
+            t = self._toc_thread
+            self._toc_thread = None
+            try:
+                t.cancel()
+            except Exception:
+                pass
+            _orphan_qthread(t, 800)
         if self._missing_thread is not None:
             t = self._missing_thread
             self._missing_thread = None

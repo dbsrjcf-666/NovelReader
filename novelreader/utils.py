@@ -12,6 +12,7 @@ import time
 from PySide6.QtCore import QBuffer, QIODevice, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPixmap
 from .paths import _app_data_dir
+from .toc_cache import clear_toc_cache
 
 # ---- 以下代码从原单文件 online_reader.pyw 按功能拆分而来 ----
 def default_font_family():
@@ -627,7 +628,7 @@ def _save_shelf_cache(folder, entries):
         pass
 
 def clear_shelf_caches(folder):
-    """清空全部书架扫描清单和封面缓存，返回删除的封面文件数。"""
+    """清空书架扫描清单、封面缓存和目录缓存，返回删除的封面文件数。"""
     app_dir = _app_data_dir()
     try:
         for name in os.listdir(app_dir):
@@ -638,6 +639,7 @@ def clear_shelf_caches(folder):
                     pass
     except OSError:
         pass
+    clear_toc_cache()  # 目录缓存也一起清掉
 
     removed = 0
     folder_covers = _cover_cache_dir()

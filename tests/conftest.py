@@ -63,7 +63,7 @@ def nr():
 
     import novelreader
     from novelreader import (app, book, config, htmlutil, logs, models, net,
-                             paths, settings, themes, threads, utils)
+                             paths, settings, themes, threads, toc_cache, utils)
     from novelreader import sources
     from novelreader.ui import (detail_page, main_window, net_search,
                                 settings_page, shelf_page, side_panel, widgets)
@@ -75,7 +75,7 @@ def nr():
     facade = _Facade([
         app, main_window, net_search, settings_page, shelf_page, side_panel,
         detail_page, widgets, threads, book, config, themes, utils, sources,
-        net, settings, paths, logs, models, htmlutil, novelreader,
+        net, settings, paths, logs, models, htmlutil, toc_cache, novelreader,
     ])
     object.__setattr__(facade, "_TEST_TMP", tmp)
     yield facade
@@ -96,6 +96,15 @@ def clean_settings(nr, app):
     yield nr.SETTINGS
     nr.SETTINGS.clear()
     nr.SETTINGS.sync()
+
+
+@pytest.fixture(autouse=True)
+def clean_toc_cache(nr):
+    """目录缓存落在临时 APPDATA 里；每个用例前后清空，避免用例之间串数据。"""
+    clear = nr.clear_toc_cache
+    clear()
+    yield
+    clear()
 
 
 def pump(app, ms=0):

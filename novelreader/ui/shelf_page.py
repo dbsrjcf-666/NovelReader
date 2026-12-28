@@ -120,7 +120,7 @@ class ShelfPage(QWidget):
         self.net_btn = QPushButton("网络搜书")  # 新增网络搜书按钮
         self.clear_cache_btn = QPushButton("清空缓存")
         self.clear_cache_btn.setToolTip(
-            "删除扫描缓存和封面缓存，不会删除书籍、分类、阅读进度")
+            "删除扫描缓存、封面缓存和目录缓存，不会删除书籍、分类、阅读进度")
 
         row.addWidget(self.choose_btn)
         row.addWidget(self.rescan_btn)
@@ -473,7 +473,7 @@ class ShelfPage(QWidget):
     def _confirm_clear_cache(self):
         if QMessageBox.question(
                 self, "清空缓存",
-                "将删除全部书架扫描缓存和全部封面缓存，"
+                "将删除全部书架扫描缓存、封面缓存和已抓取的目录缓存，"
                 "下次扫描会重新生成。\n\n"
                 "不会删除书籍、分类或阅读进度。是否继续？",
                 QMessageBox.Yes | QMessageBox.No,
