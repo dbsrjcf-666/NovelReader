@@ -11,6 +11,7 @@ from ..logs import log_note
 from ..models import source_home_override
 from ..paths import _app_data_dir
 from ..settings import SETTINGS
+from .alicesw import AliceswSource
 from .banshanren import BanshanrenSource
 from .baoshubook import BaoshubookSource
 from .bqg9 import Bqg9Source
@@ -27,7 +28,8 @@ from .toccheck import apply_toc_check, summarize_report
 BOOK_SOURCES = {s.key: s for s in
                 (Bqg9Source(), BanshanrenSource(), TkshuwSource(), ZxcsSource(),
                  Txt80Source(), YunxuangeSource(), QishuxiaSource(),
-                 BaoshubookSource(), SjshukuSource(), TtnovelsSource())}
+                 BaoshubookSource(), SjshukuSource(), TtnovelsSource(),
+                 AliceswSource())}
 
 def get_source(key):
     return BOOK_SOURCES.get(key) or BOOK_SOURCES["bqg9"]
@@ -65,6 +67,8 @@ DEFAULT_SOURCE_CONFIG = {
                 "homes": ["http://www.sjshuku.com"]},
     "ttnovels": {"name": "天天小说库（内置）", "enabled": True,
                  "homes": ["https://www.ttnovels.com", "https://ttnovels.com"]},
+    "alicesw": {"name": "爱丽丝小说网（内置）", "enabled": True,
+                "homes": ["https://www.alicesw.cc", "https://www.ailisi.org"]},
 }
 
 def source_short_name(src):
