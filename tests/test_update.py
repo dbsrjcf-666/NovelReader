@@ -116,9 +116,6 @@ def test_update_checked_manual_latest_shows_info(nr, app, window, monkeypatch):
     window._on_update_checked(True, None, "", silent=False)
     assert len(infos) == 1
     assert "最新" in str(infos[0][2])
-    window._on_update_checked(False, None, "超时", silent=False)
-    assert len(infos) == 2
-    assert "失败" in str(infos[1][2])
 
 
 class _FakeBox:
@@ -219,6 +216,24 @@ def test_update_checked_without_assets_only_offers_page(nr, app, window, monkeyp
     window._on_update_checked(True, info, "", silent=False)
     assert _FakeBox.instance.texts() == ["打开下载页", "稍后"]
     assert _FakeServices.opened == ["https://example.com/rel"]
+
+
+def test_update_check_failure_offers_releases_page(nr, app, window, monkeypatch):
+    """检查更新失败（例如 api.github.com 连不上）：给一个明确的“打开 Releases 页面”入口。"""
+    _FakeServices.opened = []
+    monkeypatch.setattr(mw_mod, "QDesktopServices", _FakeServices)
+    monkeypatch.setattr(mw_mod, "QMessageBox", _FakeBox)
+    _FakeBox.pick = 0  # 点“打开 Releases 页面”
+    window._on_update_checked(False, None, "请求超时", silent=False)
+    box = _FakeBox.instance
+    assert box.texts() == ["打开 Releases 页面", "关闭"]
+    assert "请求超时" in box.info and "Releases" in box.info
+    assert _FakeServices.opened == [mw_mod.UPDATE_RELEASES_URL]
+
+    _FakeServices.opened.clear()
+    _FakeBox.pick = 1  # 点“关闭”：不打开任何链接
+    window._on_update_checked(False, None, "请求超时", silent=False)
+    assert _FakeServices.opened == []
 
 
 # ---------------- 更新包下载、校验与替换 ----------------
@@ -441,6 +456,75 @@ def test_update_download_thread_reports_source_notes(nr, app, clean_settings, tm
     assert done and done[0][0] is True, done
     assert len(notes) == 2
     assert "GitHub 官方" in notes[0] and "ok.test" in notes[1]
+
+
+def test_slow_mirror_is_abandoned_for_next_source(nr, clean_settings, tmp_path, monkeypatch):
+    """镜像连得上但龟速：观察窗口一过就换下一个源，不用等它把 50MB 磨完。"""
+    import hashlib
+
+    import novelreader.update as update_mod
+
+    payload = b"s" * 64
+    direct = "https://github.com/o/r/releases/download/v1/u.exe"
+    asset = {"name": "u.exe", "size": len(payload), "url": direct,
+             "digest": "sha256:" + hashlib.sha256(payload).hexdigest()}
+    nr.SETTINGS.setValue(update_mod.MIRRORS_KEY,
+                         json.dumps(["https://slow.test/", "https://fast.test/"]))
+    calls = []
+    clock = [1000.0]
+    monkeypatch.setattr(update_mod.time, "monotonic", lambda: clock[0])
+
+    def gen(url, headers, timeout):
+        host = url.split("/")[2]
+        calls.append(host)
+        if host == "github.com":
+            raise nr.SourceError("连接被重置")
+        if host == "slow.test":
+            for _ in range(8):  # 每 5 秒才来 1 KB（约 0.2 KB/s），远低于阈值
+                clock[0] += 5.0
+                yield b"x" * 1024
+            return
+        for i in range(0, len(payload), 8):
+            yield payload[i:i + 8]
+
+    monkeypatch.setattr(update_mod, "_iter_asset_chunks", gen)
+    notes = []
+    dest = tmp_path / "u.exe"
+    out = update_mod.download_update_asset(asset, str(dest), note=notes.append)
+    assert out == str(dest) and dest.read_bytes() == payload
+    assert calls == ["github.com", "slow.test", "fast.test"]
+    assert len(notes) == 3
+    assert "速度过慢" in notes[-1]  # 换源提示里带上上一个源的失败原因
+    assert not os.path.exists(str(dest) + ".part")
+
+
+def test_official_source_is_not_abandoned_for_being_slow(nr, clean_settings, tmp_path,
+                                                         monkeypatch):
+    """慢速判据只对镜像生效：官方源再慢也换无可换，只能下完。"""
+    import hashlib
+
+    import novelreader.update as update_mod
+
+    payload = b"o" * 6144
+    direct = "https://github.com/o/r/releases/download/v1/u.exe"
+    asset = {"name": "u.exe", "size": len(payload), "url": direct,
+             "digest": "sha256:" + hashlib.sha256(payload).hexdigest()}
+    nr.SETTINGS.setValue(update_mod.MIRRORS_KEY, json.dumps(["https://m1.test/"]))
+    calls = []
+    clock = [1000.0]
+    monkeypatch.setattr(update_mod.time, "monotonic", lambda: clock[0])
+
+    def gen(url, headers, timeout):
+        calls.append(url.split("/")[2])
+        for i in range(0, len(payload), 1024):
+            clock[0] += 5.0  # 30 秒才下完 6 KB：镜像早被放弃了，官方不走这个判据
+            yield payload[i:i + 1024]
+
+    monkeypatch.setattr(update_mod, "_iter_asset_chunks", gen)
+    dest = tmp_path / "u.exe"
+    out = update_mod.download_update_asset(asset, str(dest))
+    assert out == str(dest) and dest.read_bytes() == payload
+    assert calls == ["github.com"]  # 一次成功，没切镜像
 
 
 def test_progress_dialog_shows_download_source(nr, app, window, monkeypatch):

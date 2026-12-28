@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -27,9 +28,14 @@ from .settings import SETTINGS
 
 DOWNLOAD_TIMEOUT = 60
 
-DOWNLOAD_CHUNK = 256 * 1024
+DOWNLOAD_CHUNK = 64 * 1024  # 块小一点，慢速镜像能及时被发现（见 MIRROR_SLOW_WINDOW）
 
 PORTABLE_NAME = "NovelReader-Portable.exe"
+
+# 国内镜像“连得上但龟速”时别一直等：观察窗口内平均速度低于阈值就换下一个下载源。
+# 只对镜像生效（官方源就算慢也只有它一个，换无可换）。
+MIRROR_SLOW_WINDOW = 20.0
+MIRROR_SLOW_MIN_RATE = 20 * 1024  # 字节/秒
 
 MIRRORS_KEY = "update/mirrors"  # settings.json 里可覆盖镜像前缀列表（JSON 数组；[] 表示只用官方）
 
@@ -89,12 +95,13 @@ def asset_candidates(asset, mirrors=None):
     out = []
     seen = set()
 
-    def add(url, label, api=False):
+    def add(url, label, api=False, mirror=False):
         url = str(url or "").strip()
         if not url or url in seen:
             return
         seen.add(url)
-        out.append({"url": url, "label": label, "api": bool(api)})
+        out.append({"url": url, "label": label, "api": bool(api),
+                    "mirror": bool(mirror)})
 
     api_url = str(asset.get("api_url") or "")
     direct = str(asset.get("url") or "")
@@ -106,7 +113,7 @@ def asset_candidates(asset, mirrors=None):
         prefixes = update_mirrors() if mirrors is None else _norm_prefixes(mirrors)
         for prefix in prefixes:
             label = urllib.parse.urlparse(prefix).netloc or prefix
-            add(prefix + direct, label)
+            add(prefix + direct, label, mirror=True)
     return out
 
 
@@ -144,12 +151,19 @@ def _iter_asset_chunks(url, headers, timeout):
 
 
 def _download_candidate(cand, part, total, sha256, progress, cancel, timeout):
-    """把单个下载源的内容下到 part，并做大小与 SHA-256 校验；失败抛 SourceError。"""
+    """把单个下载源的内容下到 part，并做大小与 SHA-256 校验；失败抛 SourceError。
+
+    镜像源还会在 MIRROR_SLOW_WINDOW 秒后检查平均速度，太慢就放弃该源（抛错交给
+    调用方换下一个）；官方源不查，因为换无可换。
+    """
     headers = {"User-Agent": HTTP_UA}
     if cand.get("api"):
         headers["Accept"] = "application/octet-stream"
     hasher = hashlib.sha256()
     done = 0
+    slow_check = bool(cand.get("mirror"))
+    started = time.monotonic()
+    rate_ok = False
     if cancel is not None and cancel():
         raise SourceError("已取消下载更新包")
     with open(part, "wb") as out:
@@ -159,6 +173,15 @@ def _download_candidate(cand, part, total, sha256, progress, cancel, timeout):
             out.write(chunk)
             hasher.update(chunk)
             done += len(chunk)
+            if slow_check and not rate_ok:
+                elapsed = time.monotonic() - started
+                if elapsed >= MIRROR_SLOW_WINDOW:
+                    rate = done / elapsed if elapsed > 0 else 0.0
+                    if rate < MIRROR_SLOW_MIN_RATE:
+                        raise SourceError(
+                            "镜像速度过慢（约 %d KB/s），已换下一个下载源"
+                            % max(1, int(rate // 1024)))
+                    rate_ok = True
             if progress is not None:
                 progress(done, total)
     if total and done != total:
@@ -186,14 +209,18 @@ def download_update_asset(asset, dest, progress=None, cancel=None,
         os.makedirs(folder, exist_ok=True)
 
     errors = []
+    prev_fail = ""
     for idx, cand in enumerate(candidates):
         if cancel is not None and cancel():
             _remove_quietly(part)
             raise SourceError("已取消下载更新包")
         if note is not None:
             try:
-                note("正在从 %s 下载更新包（第 %d/%d 个下载源）…"
-                     % (cand["label"], idx + 1, len(candidates)))
+                text = ("正在从 %s 下载更新包（第 %d/%d 个下载源）…"
+                        % (cand["label"], idx + 1, len(candidates)))
+                if prev_fail:
+                    text += "（上一个源失败：%s）" % prev_fail[:60]
+                note(text)
             except Exception:
                 pass
         try:
@@ -202,6 +229,7 @@ def download_update_asset(asset, dest, progress=None, cancel=None,
             _remove_quietly(part)
             if cancel is not None and cancel():
                 raise SourceError("已取消下载更新包")
+            prev_fail = str(e)
             errors.append("%s：%s" % (cand["label"], e))
             continue
         os.replace(part, dest)

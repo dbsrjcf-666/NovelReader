@@ -161,19 +161,20 @@ class _Source:
     name = "假源"
     concurrency = 2
 
-    def __init__(self, failures=None, always_fail=None):
+    def __init__(self, failures=None, always_fail=None, chapters=3):
         # failures: {url: [异常, ...]} 按顺序抛，抛完后正常返回
         # always_fail: {url: 异常} 每次都抛
         self.failures = {k: list(v) for k, v in (failures or {}).items()}
         self.always_fail = dict(always_fail or {})
+        self.chapter_count = chapters
         self.calls = []
         self._lock = threading.Lock()
 
     def toc(self, book_url):
         from novelreader.models import BookMeta
-        return BookMeta(title="书"), [ChapterRef("第1章", "u1"),
-                                      ChapterRef("第2章", "u2"),
-                                      ChapterRef("第3章", "u3")]
+        chapters = [ChapterRef("第%d章" % i, "u%d" % i)
+                    for i in range(1, self.chapter_count + 1)]
+        return BookMeta(title="书"), chapters
 
     def chapter_text(self, url):
         with self._lock:
@@ -299,3 +300,68 @@ def test_download_cancel_during_wait(nr, app, clean_settings, tmp_path, monkeypa
     assert done and done[0][0] is False, done
     assert "取消" in done[0][1]
     assert src.count("u2") == 1  # 取消后没有再重试
+
+
+# ---------------- 断点清单写盘节流 ----------------
+
+def _freeze_threads_time(monkeypatch):
+    """把 threads 模块里的 time 换成可控的假时钟（不影响其它模块）。"""
+    import types
+
+    import novelreader.threads as threads_mod
+
+    clock = {"t": 0.0}
+    fake = types.SimpleNamespace(time=lambda: clock["t"],
+                                 sleep=lambda _s: None,
+                                 strftime=time.strftime,
+                                 monotonic=lambda: clock["t"])
+    monkeypatch.setattr(threads_mod, "time", fake)
+    return clock
+
+
+def test_resume_write_is_throttled_to_every_five_chapters(nr, app, clean_settings,
+                                                           tmp_path, monkeypatch):
+    """断点清单不再每章重写：时间不动时，靠“每 5 章”兜底，实际只写 3 次而不是 13 次。"""
+    _freeze_threads_time(monkeypatch)
+    src = _Source(chapters=12)
+    thread = _make_thread(nr, src, tmp_path, monkeypatch)
+    writes = []
+    original = thread._write_resume
+
+    def spy(path, payload):
+        writes.append(int(payload.get("next_index", -1)))
+        return original(path, payload)
+
+    thread._write_resume = spy
+    done = []
+    thread.done.connect(lambda ok, msg: done.append((ok, msg)))
+    thread.run()
+    assert done and done[0][0] is True, done
+    assert writes == [0, 5, 10]  # 文件头 1 次 + 第 5、10 章各 1 次
+
+    # 最终文件完整、断点清单在完成后被删除
+    text = open(thread.file_path, encoding="utf-8").read()
+    assert text.count("正文u") == 12
+    assert not os.path.isfile(thread.file_path + ".resume.json")
+
+
+def test_resume_forced_on_cancel_before_throttle_window(nr, app, clean_settings,
+                                                        tmp_path, monkeypatch):
+    """取消时即使还没到节流窗口，也要把最新断点强制落盘。"""
+    _freeze_threads_time(monkeypatch)
+    src = _Source(failures={
+        "u2": [net_mod.RateLimitError(429, "Too Many Requests", 300, "u2")]})
+    thread = _make_thread(nr, src, tmp_path, monkeypatch)
+
+    def fake_wait(seconds):
+        thread.cancel()
+        return False
+
+    thread._wait_seconds = fake_wait
+    done = []
+    thread.done.connect(lambda ok, msg: done.append((ok, msg)))
+    thread.run()
+    assert done and done[0][0] is False, done
+    assert "取消" in done[0][1]
+    resume = json.load(open(thread.file_path + ".resume.json", encoding="utf-8"))
+    assert resume["next_index"] == 1  # 第 1 章已写完并落盘（不是文件头那次写的 0）

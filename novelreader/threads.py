@@ -458,6 +458,8 @@ class DownloadThread(QThread):
     rate_limit_retries = 3  # 被站点限流（429）时最多等几次 Retry-After
     chapter_retries = 2  # 其它临时失败（超时/断线/解析失败）最多重试几次
     MAX_CONSECUTIVE_FAILURES = 6  # 连续这么多章失败就说明站点/网络整体不可用，停下保留断点
+    RESUME_WRITE_INTERVAL = 2.0  # 秒：断点清单最短写盘间隔（不用每章都重写整个 JSON）
+    RESUME_WRITE_EVERY = 5  # 章：没到时间间隔时最多攒这么多章也写一次
 
     def __init__(self, source, book_url, title, file_path, limit=0, parent=None,
                  author=""):
@@ -601,6 +603,7 @@ class DownloadThread(QThread):
         next_index = 0
         total = 0
         meta = None
+        resume_ready = False  # 断点清单是否已建立（之后异常/取消时才会补写）
         try:
             self.progress.emit(0, 0, "正在解析目录…")
             meta, chapters = self.source.toc(self.book_url)
@@ -655,6 +658,33 @@ class DownloadThread(QThread):
                     mode = "r+"
                     effective_offset = offset
 
+            next_index = start_index
+            resume_saved_at = time.time()
+            resume_pending = 0
+
+            def resume_payload():
+                return {
+                    "book_url": self.book_url, "limit": int(self.limit),
+                    "total": total, "next_index": next_index,
+                    "offset": offset, "title": book_title,
+                    "source_key": getattr(self.source, "key", ""),
+                    "source_name": getattr(self.source, "name", ""),
+                    "missing": self._missing,
+                }
+
+            def save_resume(force=False):
+                """写断点清单：平时按间隔/章数节流，退出（取消/失败/完成）时强制写。"""
+                nonlocal resume_saved_at, resume_pending
+                now = time.time()
+                if not force:
+                    resume_pending += 1
+                    if (resume_pending < self.RESUME_WRITE_EVERY
+                            and now - resume_saved_at < self.RESUME_WRITE_INTERVAL):
+                        return
+                self._write_resume(resume_path, resume_payload())
+                resume_saved_at = now
+                resume_pending = 0
+
             downloaded_now = 0
             with open(tmp_path, mode, encoding="utf-8") as f:
                 if resume is None:
@@ -670,16 +700,11 @@ class DownloadThread(QThread):
                     f.write("地址：%s\n" % self.book_url)
                     f.write("章节：%d\n\n" % total)
                     offset = f.tell()
-                    self._write_resume(resume_path, {
-                        "book_url": self.book_url, "limit": int(self.limit),
-                        "total": total, "next_index": 0, "offset": offset,
-                        "title": book_title,
-                        "source_key": getattr(self.source, "key", ""),
-                        "source_name": getattr(self.source, "name", ""),
-                    })
+                    save_resume(force=True)
                 else:
                     f.seek(max(0, offset))
                     f.truncate()
+                resume_ready = True
 
                 workers = max(1, min(8, int(getattr(self.source, "concurrency", 4))))
                 window = workers * 2
@@ -695,7 +720,6 @@ class DownloadThread(QThread):
                 for idx in range(start_index, min(total, start_index + window)):
                     submit(idx)
 
-                next_index = start_index
                 consecutive_failures = 0
                 while next_index < total:
                     if self._stop:
@@ -712,6 +736,7 @@ class DownloadThread(QThread):
                             self.progress.emit(
                                 next_index, total,
                                 "站点拒绝访问，已保留断点：%s" % str(e)[:60])
+                            save_resume(force=True)
                             self.done.emit(
                                 False,
                                 "第 %d 章《%s》被站点拒绝访问：%s\n"
@@ -753,17 +778,12 @@ class DownloadThread(QThread):
                     if chapter_ok:
                         downloaded_now += 1
                     offset = f.tell()
-                    self._write_resume(resume_path, {
-                        "book_url": self.book_url, "limit": int(self.limit),
-                        "total": total, "next_index": next_index,
-                        "offset": offset, "title": book_title,
-                        "source_key": getattr(self.source, "key", ""),
-                        "source_name": getattr(self.source, "name", ""),
-                        "missing": self._missing,
-                    })
+                    save_resume()
                     self.progress.emit(next_index, total, chapter.title)
                     submit(next_index + window - 1)
 
+            if self._stop or next_index < total:
+                save_resume(force=True)  # 取消/失败/未完成：把当前进度强制落盘
             if self._stop:
                 self.done.emit(False, "已取消下载，已保留 %d/%d 章；下次继续" %
                                (next_index, total))
@@ -806,6 +826,11 @@ class DownloadThread(QThread):
             self.done.emit(True, summary + "\n" + self.file_path)
         except Exception as e:
             # 已写入的章节和 resume 清单保留，避免网络/磁盘异常后从头再来
+            try:
+                if resume_ready:
+                    save_resume(force=True)
+            except Exception:
+                pass
             self.done.emit(False, str(e))
         finally:
             if executor is not None:

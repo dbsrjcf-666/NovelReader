@@ -16,6 +16,7 @@ try:
 except Exception:
     _requests = None
 from . import APP_VERSION, UPDATE_API_URL, UPDATE_RELEASES_URL, UPDATE_REPO
+from .settings import SETTINGS
 
 # ---- 以下代码从原单文件 online_reader.pyw 按功能拆分而来 ----
 HTTP_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -56,6 +57,38 @@ def set_insecure_ssl(flag):
     _INSECURE_SSL = bool(flag)
 
 _host_family_pref = {}  # host(lower) → socket.AF_INET / socket.AF_INET6（默认 IPv4 优先）
+
+HOST_FAMILY_KEY = "net/host_family"  # settings.json：记住哪些域名优先用 IPv6（跨重启生效）
+
+
+def load_host_family_prefs():
+    """从 settings.json 读回记住的地址族偏好：重启后首个请求不必再撞一次 403。"""
+    try:
+        raw = SETTINGS.value(HOST_FAMILY_KEY, "", type=str)
+        data = json.loads(raw) if raw else {}
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        return _host_family_pref
+    for host, name in data.items():
+        key = str(host or "").strip().lower()
+        if not key:
+            continue
+        if str(name).lower() == "ipv6":
+            _host_family_pref[key] = socket.AF_INET6
+        elif str(name).lower() == "ipv4":
+            _host_family_pref[key] = socket.AF_INET
+    return _host_family_pref
+
+
+def _save_host_family_prefs():
+    try:
+        payload = {host: ("ipv6" if fam == socket.AF_INET6 else "ipv4")
+                   for host, fam in _host_family_pref.items()
+                   if fam in (socket.AF_INET, socket.AF_INET6)}
+        SETTINGS.setValue(HOST_FAMILY_KEY, json.dumps(payload, ensure_ascii=False))
+    except Exception:
+        pass
 
 
 def _prefer_ipv4_dns():
@@ -98,11 +131,15 @@ def _prefer_ipv4_dns():
 
 
 def flip_host_family(host):
-    """在 IPv4 / IPv6 之间切换该域名的优先地址族，返回切换后优先的地址族。"""
+    """在 IPv4 / IPv6 之间切换该域名的优先地址族，返回切换后优先的地址族。
+
+    切换结果写进 settings.json：下次启动直接用，不用再等一次 403 才翻过来。
+    """
     key = str(host or "").lower()
     cur = _host_family_pref.get(key)
     nxt = socket.AF_INET6 if cur != socket.AF_INET6 else socket.AF_INET
     _host_family_pref[key] = nxt
+    _save_host_family_prefs()
     return nxt
 
 
@@ -111,6 +148,7 @@ def host_family(host):
     return _host_family_pref.get(str(host or "").lower(), socket.AF_INET)
 
 _prefer_ipv4_dns()
+load_host_family_prefs()
 
 def _cache_get(url, ttl):
     """读取页面缓存；过期或不存在返回 None。加锁避免并发遍历/写入冲突。"""

@@ -101,6 +101,48 @@ def test_dns_pref_orders_ipv6_first_after_flip(nr):
     assert net_mod.host_family("other.test") == socket.AF_INET
 
 
+def test_host_family_pref_is_persisted(nr, clean_settings):
+    """翻转结果写进 settings.json，重启（内存清空后重新加载）仍是 IPv6。"""
+    assert net_mod.host_family("img.test") == socket.AF_INET
+    assert net_mod.flip_host_family("img.test") == socket.AF_INET6
+    saved = json.loads(clean_settings.value(net_mod.HOST_FAMILY_KEY, "", type=str))
+    assert saved == {"img.test": "ipv6"}
+
+    net_mod._host_family_pref.clear()  # 模拟重启：内存是空的
+    net_mod.load_host_family_prefs()
+    assert net_mod.host_family("img.test") == socket.AF_INET6
+    assert net_mod.host_family("other.test") == socket.AF_INET
+
+    # 再翻回 IPv4 也会被记住（下次不会一直用已经失效的 IPv6）
+    assert net_mod.flip_host_family("img.test") == socket.AF_INET
+    saved = json.loads(clean_settings.value(net_mod.HOST_FAMILY_KEY, "", type=str))
+    assert saved == {"img.test": "ipv4"}
+
+
+def test_load_host_family_prefs_tolerates_bad_data(nr, clean_settings):
+    clean_settings.setValue(net_mod.HOST_FAMILY_KEY, "not json")
+    net_mod._host_family_pref.clear()
+    net_mod.load_host_family_prefs()
+    assert net_mod.host_family("x.test") == socket.AF_INET
+
+    clean_settings.setValue(net_mod.HOST_FAMILY_KEY, json.dumps(["a list"]))
+    net_mod._host_family_pref.clear()
+    net_mod.load_host_family_prefs()
+    assert net_mod.host_family("x.test") == socket.AF_INET
+
+
+def test_403_flip_is_persisted_from_http_get(nr, clean_settings, monkeypatch):
+    """真实请求路径：403 翻转地址族后，下一次启动直接从 IPv6 开始。"""
+    session = _Session([
+        _Resp(403, {}, b"", "Forbidden"),
+        _Resp(200, {}, b"<html>ok</html>", "OK"),
+    ])
+    monkeypatch.setattr(net_mod, "_http_session", lambda: session)
+    net_mod.http_get("https://www.banshanren2.com/book/1/2.html", use_cache=False, retries=0)
+    saved = json.loads(clean_settings.value(net_mod.HOST_FAMILY_KEY, "", type=str))
+    assert saved.get("www.banshanren2.com") == "ipv6"
+
+
 def test_looks_connection_error(nr):
     assert net_mod._looks_connection_error(ConnectionResetError(10054, "reset"))
     assert net_mod._looks_connection_error(RuntimeError("Remote end closed connection"))

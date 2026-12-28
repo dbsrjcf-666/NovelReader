@@ -1829,9 +1829,18 @@ class MainWindow(QWidget):
                 pass
         if not ok:
             if not silent:
-                QMessageBox.information(
-                    self, "检查更新",
-                    "检查更新失败：\n%s\n\n可能是网络问题，稍后再试。" % err)
+                box = QMessageBox(self)
+                box.setWindowTitle("检查更新")
+                box.setIcon(QMessageBox.Information)
+                box.setText("检查更新失败")
+                box.setInformativeText(
+                    "%s\n\n可能是网络问题，稍后再试；"
+                    "也可以打开 Releases 页面手动查看最新版本。" % err)
+                page_btn = box.addButton("打开 Releases 页面", QMessageBox.ActionRole)
+                box.addButton("关闭", QMessageBox.RejectRole)
+                box.exec()
+                if box.clickedButton() is page_btn:
+                    QDesktopServices.openUrl(QUrl(UPDATE_RELEASES_URL))
             return
         if not info:
             if not silent:
