@@ -8,6 +8,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from ..logs import log_note
+from ..models import source_home_override
 from ..paths import _app_data_dir
 from ..settings import SETTINGS
 from .banshanren import BanshanrenSource
@@ -158,19 +159,22 @@ def load_source_config(write_template=True):
         save_source_config_template(DEFAULT_SOURCE_CONFIG)
     return data
 
-def set_source_home(src, new_home):
-    """切换书源主域名，同时同步 referer / mobile / alt_home 等周边地址。"""
+def _home_swap_fields(src, new_home):
+    """切到 new_home 时需要同步改动的字段（只计算，不改对象本身）。
+
+    set_source_home 用它改全局状态，镜像回退也用它做“请求级覆盖”。
+    """
     old = getattr(src, "home", "") or ""
-    src.home = new_home
+    fields = {"home": new_home}
     oh, nh = _base_host(old), _base_host(new_home)
     if not oh or not nh or oh == nh:
-        return
+        return fields
     try:
         ref = getattr(src, "referer", None)
         if ref and _base_host(ref) == oh:
             rp = urllib.parse.urlparse(ref)
             np = urllib.parse.urlparse(new_home)
-            src.referer = urllib.parse.urlunparse(rp._replace(netloc=np.netloc))
+            fields["referer"] = urllib.parse.urlunparse(rp._replace(netloc=np.netloc))
     except Exception:
         pass
     try:
@@ -182,15 +186,22 @@ def set_source_home(src, new_home):
             stem_new = nh[4:] if nh.startswith("www.") else nh
             if mh in ("m." + stem_old, stem_old):
                 new_mh = ("m." + stem_new) if mh.startswith("m.") else stem_new
-                src.mobile = urllib.parse.urlunparse(mp._replace(netloc=new_mh))
+                fields["mobile"] = urllib.parse.urlunparse(mp._replace(netloc=new_mh))
     except Exception:
         pass
     try:
         alt = getattr(src, "alt_home", None)
         if alt and _base_host(alt) == nh:
-            src.alt_home = old
+            fields["alt_home"] = old
     except Exception:
         pass
+    return fields
+
+
+def set_source_home(src, new_home):
+    """切换书源主域名，同时同步 referer / mobile / alt_home 等周边地址。"""
+    for name, value in _home_swap_fields(src, new_home).items():
+        setattr(src, name, value)
 
 def _source_home_candidates(src):
     """该书的候选主域名快照（当前主域在前，镜像在后）。加锁读取，避免读到半改状态。"""
@@ -270,10 +281,12 @@ def _postprocess_toc(src, result):
     return result
 
 def _install_mirror_fallback(src):
-    """给书源方法套一层“主域名失败自动换镜像域名重试一次”的逻辑。
+    """给书源方法套一层“主域名失败自动换镜像域名重试”的逻辑。
 
-    切换主域名会改写共享的书源单例（home/referer/mobile/mirror_homes），所以状态读写都
-    在每书源一把 RLock（src._mirror_lock）里进行；请求本身不持锁，避免把下载并发串行化。
+    请求镜像时用线程局部的请求级覆盖（source_home_override）改本次看到的 home /
+    referer / mobile，不碰共享的书源单例；只有请求确实成功后才在书源锁里提交全局
+    主域名与 sources/<key>/base。这样聚合搜索、后台下载同时用同一个书源时，别的线程
+    不会读到“还没验证成功”的镜像域名，失败的尝试也不会留下任何全局痕迹。
     """
     if getattr(src, "_mirror_fallback", False) or getattr(src, "mirror_self_managed", False):
         return src
@@ -307,15 +320,15 @@ def _install_mirror_fallback(src):
                              % (src.key, method_name, str(e)[:80],
                                 "、".join(alts)))
                     last = e
-                    last_alt = ""
                     for alt in alts:
-                        last_alt = alt
-                        _set_home_locked(src, alt)
+                        fields = _home_swap_fields(src, alt)
                         try:
-                            result = orig(*args, **kwargs)
+                            with source_home_override(src, fields):
+                                result = orig(*args, **kwargs)
                         except Exception as e2:
                             last = e2
                             continue
+                        # 镜像请求已确认成功，才提交全局主域名（锁内一次性改完）
                         _set_home_locked(
                             src, alt,
                             [h for h in homes if not _same_base(h, alt)])
@@ -325,10 +338,7 @@ def _install_mirror_fallback(src):
                             pass
                         log_note("书源 %s 已切换到可用镜像：%s" % (src.key, alt))
                         return finish(result)
-                    # 全部镜像都失败：只在没有被别的线程改成其它镜像时才还原原主域，
-                    # 避免把另一个线程刚验证可用的镜像覆盖回去。
-                    if _same_base(getattr(src, "home", ""), last_alt):
-                        _set_home_locked(src, homes[0], homes[1:])
+                    # 全部镜像都失败：全局主域名压根没被改过，不需要回滚
                     raise last
             return wrapped
 

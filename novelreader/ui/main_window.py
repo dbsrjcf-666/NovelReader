@@ -1480,18 +1480,20 @@ class MainWindow(ShelfMixin, StealthMixin, UpdateMixin, BookUpdateMixin, QWidget
     def _start_background_source_probe(self):
         thread = SourceProbeAllThread(self)
         self._probe_all_thread = thread
-        self._probe_all_result = {"ok": 0, "failed": []}
+        self._probe_all_result = {"ok": 0, "partial": 0, "failed": []}
         thread.one.connect(self._on_bg_probe_one)
         thread.done.connect(self._on_bg_probe_done)
         thread.start()
 
-    def _on_bg_probe_one(self, key, ok, message):
-        save_source_health_item(key, ok, message)
+    def _on_bg_probe_one(self, key, ok, message, verified=True):
+        save_source_health_item(key, ok, message, verified=verified)
         result = getattr(self, "_probe_all_result", None)
         if result is None:
             return
-        if ok:
+        if ok and verified:
             result["ok"] += 1
+        elif ok:
+            result["partial"] = int(result.get("partial", 0)) + 1
         else:
             result["failed"].append(source_short_name(get_source(key)))
 
@@ -1505,13 +1507,17 @@ class MainWindow(ShelfMixin, StealthMixin, UpdateMixin, BookUpdateMixin, QWidget
                 pass
         result = getattr(self, "_probe_all_result", None) or {}
         failed = list(result.get("failed") or [])
-        log_note("后台书源巡检完成：%d 个可用，%d 个不可用%s"
-                 % (int(result.get("ok", 0)), len(failed),
+        partial = int(result.get("partial", 0) or 0)
+        log_note("后台书源巡检完成：%d 个可用，%d 个仅连通未验证，%d 个不可用%s"
+                 % (int(result.get("ok", 0)), partial, len(failed),
                     ("：" + "、".join(failed)) if failed else ""))
         if failed:
             self.toast.show_message(
                 "有 %d 个书源不可用：%s（设置 → 书源 查看）"
                 % (len(failed), "、".join(failed)), 6000)
+        elif partial:
+            self.toast.show_message(
+                "有 %d 个书源仅能连通、没验证到内容（设置 → 书源 查看）" % partial, 5000)
         try:
             self.side_panel.settings_page.refresh_source_health()
         except Exception:

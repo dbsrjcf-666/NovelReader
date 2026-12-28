@@ -245,6 +245,110 @@ def test_search_dialog_marks_unhealthy_source_in_combo(nr, app, clean_settings, 
         dlg.close()
 
 
+# ---------------- 健康记录并发写 + 巡检区分“连通”与“可用” ----------------
+
+def test_save_source_health_item_is_thread_safe(nr, clean_settings):
+    """自动巡检 / 手动诊断 / 设置页检测同时写：不同书源的记录不能互相覆盖。"""
+    import threading
+
+    def worker(key):
+        for _ in range(5):
+            nr.save_source_health_item(key, True, "正常 %s" % key)
+
+    threads = [threading.Thread(target=worker, args=("src%d" % i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5.0)
+    data = nr.load_source_health()
+    assert sorted(data) == ["src%d" % i for i in range(8)]
+    assert all(item["ok"] is True and item["verified"] is True for item in data.values())
+
+
+def test_save_source_health_item_records_unverified(nr, clean_settings):
+    nr.save_source_health_item("bqg9", True, "能连上但没搜到结果", verified=False)
+    item = nr.load_source_health()["bqg9"]
+    assert item["ok"] is True and item["verified"] is False
+
+
+def test_probe_all_marks_empty_hits_as_unverified(nr, app, clean_settings):
+    """搜索 0 条只算“仅连通”，不能算正常可用。"""
+    from novelreader.models import BookHit, SearchPage
+
+    class WithHits:
+        key = "probe_hits"
+        name = "有结果"
+        enabled = True
+        probe_keyword = "斗破苍穹"
+
+        def search(self, keyword, page=1):
+            return SearchPage([BookHit("书", "https://h.test/1")], 1, 1)
+
+    class NoHits:
+        key = "probe_none"
+        name = "没结果"
+        enabled = True
+        probe_keyword = "斗破苍穹"
+
+        def search(self, keyword, page=1):
+            return SearchPage([], 1, 1)
+
+    saved = dict(nr.BOOK_SOURCES)
+    nr.BOOK_SOURCES.clear()
+    nr.BOOK_SOURCES.update({"probe_hits": WithHits(), "probe_none": NoHits()})
+    got = []
+    try:
+        thread = nr.SourceProbeAllThread()
+        thread.one.connect(lambda key, ok, msg, verified: got.append((key, ok, msg, verified)))
+        thread.run()
+    finally:
+        nr.BOOK_SOURCES.clear()
+        nr.BOOK_SOURCES.update(saved)
+    by_key = {k: (ok, msg, verified) for k, ok, msg, verified in got}
+    assert by_key["probe_hits"][0] is True and by_key["probe_hits"][2] is True
+    assert by_key["probe_none"][0] is True and by_key["probe_none"][2] is False
+    assert "未验证" in by_key["probe_none"][1]
+
+
+def test_settings_page_shows_partial_health_state(nr, app, clean_settings):
+    from novelreader.ui.settings_page import SettingsPage
+
+    nr.save_source_health_item("bqg9", True, "能连上，但没有搜到结果", verified=False)
+    page = SettingsPage()
+    try:
+        label = page._source_health_labels["bqg9"]
+        assert "⚠" in label.text() and "仅连通" in label.text()
+        assert "没验证" in label.toolTip()
+
+        page._on_probe_all_one("bqg9", True, "能连上，但没有搜到结果（未验证目录/正文）",
+                               False)
+        page._probe_all = None
+        page._on_probe_all_done()
+        assert "仅能连通" in page.test_label.text()
+    finally:
+        page.close()
+
+
+def test_background_probe_partial_state_toast(nr, app, clean_settings, tmp_path, monkeypatch):
+    nr.SETTINGS.setValue("shelf/folder", str(tmp_path))
+    window = nr.MainWindow()
+    try:
+        from conftest import pump
+        toasts = []
+        monkeypatch.setattr(window.toast, "show_message",
+                            lambda text, ms=1800: toasts.append(text))
+        window._probe_all_result = {"ok": 0, "partial": 0, "failed": []}
+        window._on_bg_probe_one("bqg9", True, "能连上，但没搜到结果", False)
+        assert window._probe_all_result["partial"] == 1
+        assert window._probe_all_result["ok"] == 0
+        window._on_bg_probe_done()
+        assert toasts and "仅能连通" in toasts[0]
+        assert nr.load_source_health()["bqg9"]["verified"] is False
+        pump(app, 20)
+    finally:
+        window.close()
+
+
 # ---------------- 启动自动巡检 ----------------
 
 

@@ -24,7 +24,7 @@
 import os
 
 APP_NAME = "NovelReader"
-APP_VERSION = "1.8.1"
+APP_VERSION = "1.9.0"
 __version__ = APP_VERSION
 
 UPDATE_REPO = "dbsrjcf-666/NovelReader"

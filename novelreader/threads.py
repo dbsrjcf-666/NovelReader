@@ -428,29 +428,49 @@ class UpdateDownloadThread(QThread):
         self.digest_verified = bool(update.asset_sha256(self.asset))
         self.done.emit(True, path, "")
 
+_source_health_lock = threading.Lock()
+
+
 def load_source_health():
-    """读取各书源上次检测结果：{key: {ok, msg, time}}。"""
+    """读取各书源上次检测结果：{key: {ok, verified, msg, time}}。"""
     try:
         raw = json.loads(SETTINGS.value("source_health", "{}"))
         return raw if isinstance(raw, dict) else {}
     except Exception:
         return {}
 
-def save_source_health_item(key, ok, message):
-    data = load_source_health()
-    data[key] = {"ok": bool(ok), "msg": str(message or "")[:160],
-                 "time": int(time.time())}
-    try:
-        SETTINGS.setValue("source_health", json.dumps(data, ensure_ascii=False))
-    except Exception:
-        pass
+
+def save_source_health_item(key, ok, message, verified=True):
+    """写入一个书源的检测结果。
+
+    自动巡检 / 手动诊断 / 设置页检测可能同时进行：读-改-写必须串行（否则后写的
+    会把别的书源刚更新的记录整条覆盖掉）。落盘走 SETTINGS（内部是临时文件 +
+    os.replace 的原子写）。
+    verified=False 表示“能连上但没验证到内容”（例如搜索返回 0 条），界面显示为
+    黄色警示而不是可用。
+    """
+    with _source_health_lock:
+        data = load_source_health()
+        data[key] = {"ok": bool(ok), "verified": bool(verified),
+                     "msg": str(message or "")[:160],
+                     "time": int(time.time())}
+        try:
+            SETTINGS.setValue("source_health", json.dumps(data, ensure_ascii=False))
+        except Exception:
+            pass
     return data
 
+
 class SourceProbeAllThread(QThread):
-    """设置页“检测全部书源”：逐个试搜一次并回报状态。"""
+    """设置页“检测全部书源”：逐个试搜一次并回报状态。
+
+    one 的最后一个参数是 verified：True 表示搜到了结果（确实能用），False 表示
+    只能连上但没搜到内容（站点限流、关键词无书或页面结构变了都可能），界面按“仅连通”
+    警示，不算正常可用。
+    """
 
     progress = Signal(str, int, int)
-    one = Signal(str, bool, str)
+    one = Signal(str, bool, str, bool)  # key / 可用 / 说明 / 是否验证到内容
     done = Signal()
 
     def __init__(self, parent=None):
@@ -469,18 +489,19 @@ class SourceProbeAllThread(QThread):
                 return
             self.progress.emit(key, i, total)
             src = get_source(key)
-            ok, msg = False, ""
+            ok, verified, msg = False, False, ""
             try:
                 page = src.search(getattr(src, "probe_keyword", "斗破苍穹"), 1)
                 if page.hits:
-                    ok, msg = True, "正常，返回 %d 条结果" % len(page.hits)
+                    ok, verified, msg = True, True, "正常，返回 %d 条结果" % len(page.hits)
                 else:
-                    ok, msg = True, "能连上，但没有搜到结果（可能限流或站点无此书）"
+                    ok, verified = True, False
+                    msg = "能连上，但没有搜到结果（未验证目录/正文，可能限流或站点无此书）"
             except Exception as e:
                 ok, msg = False, "失败：%s" % str(e)[:140]
             if self._cancel:
                 return
-            self.one.emit(key, ok, msg)
+            self.one.emit(key, ok, msg, verified)
         if not self._cancel:
             self.done.emit()
 

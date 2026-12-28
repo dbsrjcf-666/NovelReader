@@ -114,6 +114,8 @@ class OnlineSearchDialog(QDialog):
             item = health.get(key)
             if isinstance(item, dict) and item.get("ok") is False:
                 label += "（上次检测不可用）"  # 仍可点，站点可能已恢复
+            elif isinstance(item, dict) and item.get("verified") is False:
+                label += "（上次仅能连通）"
             self.source_combo.addItem(label, key)
         idx = self.source_combo.findData(source_key)
         if idx < 0:
@@ -960,6 +962,9 @@ class OnlineSearchDialog(QDialog):
             item = health.get(key)
             if not ok and isinstance(item, dict) and item.get("ok") is False:
                 line += "；上次检测也不可用"
+            elif (not ok and isinstance(item, dict) and item.get("ok")
+                  and item.get("verified") is False):
+                line += "；上次仅检测到连通"
             lines.append(line)
         self.status_label.setToolTip("\n".join(lines))
 

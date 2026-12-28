@@ -134,7 +134,9 @@ class SettingsPage(QWidget):
             "失败时会把当时抓到的页面存到 logs/source_diag_*.html，方便排查站点改版")
         self.test_btn.clicked.connect(self.test_source)
         self.test_all_btn = QPushButton("检测全部书源")
-        self.test_all_btn.setToolTip("逐个试搜一次，结果会记在左侧状态列里")
+        self.test_all_btn.setToolTip(
+            "逐个试搜一次，结果会记在左侧状态列里：✔ 搜到结果可用；⚠ 仅能连通（没搜到结果，"
+            "没验证目录/正文）；✘ 不可用")
         self.test_all_btn.clicked.connect(self.test_all_sources)
         self.source_cfg_btn = QPushButton("书源配置")
         self.source_cfg_btn.setToolTip(
@@ -393,8 +395,8 @@ class SettingsPage(QWidget):
         self.test_label.setText("正在检测 %s（%d/%d）…"
                                 % (src.name, done + 1, total))
 
-    def _on_probe_all_one(self, key, ok, message):
-        save_source_health_item(key, ok, message)
+    def _on_probe_all_one(self, key, ok, message, verified=True):
+        save_source_health_item(key, ok, message, verified=verified)
         self.refresh_source_health()
         self._apply_source_row_compact()  # 镜像域名可能已切换，刷新显示地址
 
@@ -405,10 +407,16 @@ class SettingsPage(QWidget):
         data = load_source_health()
         keys = [k for k in BOOK_SOURCES if getattr(get_source(k), "enabled", True)]
         ok_n = sum(1 for k in keys
-                   if isinstance(data.get(k), dict) and data[k].get("ok"))
-        self.test_label.setText(
-            "检测完成：%d/%d 个书源可用（鼠标停在右侧状态上看详情）"
-            % (ok_n, len(keys)))
+                   if isinstance(data.get(k), dict) and data[k].get("ok")
+                   and data[k].get("verified", True) is not False)
+        partial_n = sum(1 for k in keys
+                        if isinstance(data.get(k), dict) and data[k].get("ok")
+                        and data[k].get("verified", True) is False)
+        text = ("检测完成：%d/%d 个书源可用（鼠标停在右侧状态上看详情）"
+                % (ok_n, len(keys)))
+        if partial_n:
+            text = text[:-1] + "，%d 个仅能连通未验证）" % partial_n
+        self.test_label.setText(text)
 
     def refresh_source_health(self):
         data = load_source_health()
@@ -425,18 +433,26 @@ class SettingsPage(QWidget):
                 label.setStyleSheet("")
                 continue
             ok = bool(item.get("ok"))
+            verified = item.get("verified", True) is not False
             narrow = bool(getattr(self, "_narrow_form", False))
-            label.setText(("✔" if ok else "✘") if narrow
-                          else ("✔ 可用" if ok else "✘ 不可用"))
-            label.setStyleSheet(
-                "color:#2da44e; font-size:11px;" if ok
-                else "color:#e5534b; font-size:11px;")
+            if ok and verified:
+                label.setText("✔" if narrow else "✔ 可用")
+                label.setStyleSheet("color:#2da44e; font-size:11px;")
+            elif ok:
+                label.setText("⚠" if narrow else "⚠ 仅连通")
+                label.setStyleSheet("color:#d29922; font-size:11px;")
+            else:
+                label.setText("✘" if narrow else "✘ 不可用")
+                label.setStyleSheet("color:#e5534b; font-size:11px;")
             try:
                 ts = time.strftime("%m-%d %H:%M",
                                    time.localtime(int(item.get("time", 0))))
             except Exception:
                 ts = ""
-            label.setToolTip("%s 检测：%s" % (ts, item.get("msg", "")))
+            tip = "%s 检测：%s" % (ts, item.get("msg", ""))
+            if ok and not verified:
+                tip += "\n（仅能连通，没验证到目录/正文，不代表完整可用）"
+            label.setToolTip(tip)
 
     def stop_probe(self):
         """设置页被关闭/程序退出时收尾探测线程，避免销毁运行中的 QThread。"""

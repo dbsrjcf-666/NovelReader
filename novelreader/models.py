@@ -1,5 +1,40 @@
 """书源数据对象与书源基类。"""
 
+import threading
+
+# 请求级域名覆盖：只对当前线程、指定书源实例生效（镜像切换时用，不污染共享单例）
+_override_state = threading.local()
+
+_OVERRIDE_FIELDS = ("home", "referer", "mobile", "alt_home")
+
+
+class source_home_override:
+    """在 with 块内临时把某个书源的 home 及其派生地址换成指定值。
+
+    只改当前线程看到的值，书源对象本身的 home 保持不变；请求验证成功后由调用方
+    再提交全局主域名。同一个线程里可以嵌套（后进入的覆盖先生效）。
+    """
+
+    def __init__(self, source, fields):
+        self._source = source
+        self._fields = dict(fields or {})
+
+    def __enter__(self):
+        stack = getattr(_override_state, "stack", None)
+        if stack is None:
+            stack = []
+            _override_state.stack = stack
+        stack.append((self._source, self._fields))
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        stack = getattr(_override_state, "stack", None) or []
+        for i in range(len(stack) - 1, -1, -1):
+            if stack[i][0] is self._source and stack[i][1] is self._fields:
+                del stack[i]
+                break
+        return False
+
 
 # ---- 以下代码从原单文件 online_reader.pyw 按功能拆分而来 ----
 class BookHit:
@@ -98,6 +133,15 @@ class BookSource:
     timeout = None  # 单次请求超时（秒），None 用全局默认
     enabled = True  # 可在 sources.json 里设为 false 停用
     mirror_homes = ()  # 镜像域名候选（主域名失败时依次尝试，可用后缓存）
+
+    def __getattribute__(self, name):
+        if name in _OVERRIDE_FIELDS:
+            stack = getattr(_override_state, "stack", None)
+            if stack:
+                for src, fields in reversed(stack):
+                    if src is self and name in fields:
+                        return fields[name]
+        return object.__getattribute__(self, name)
 
     def search(self, keyword, page=1):
         raise NotImplementedError

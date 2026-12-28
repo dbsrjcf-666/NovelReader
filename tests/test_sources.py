@@ -185,6 +185,126 @@ def test_mirror_fallback_restores_when_all_fail(nr, clean_settings):
     assert list(src.mirror_homes) == ["https://fail-b.example"]
 
 
+# ---------------- 请求级镜像覆盖（并发安全） ----------------
+
+def test_source_home_override_is_thread_local(nr):
+    """请求级覆盖只影响当前线程，退出 with 后恢复；别的线程看不到。"""
+    import threading
+
+    src = nr.BookSource()
+    src.home = "https://base.test/"
+
+    def worker(seen):
+        seen.append(src.home)
+        with nr.source_home_override(src, {"home": "https://alt.test/"}):
+            seen.append(src.home)
+            nested = []
+            t = threading.Thread(target=lambda: nested.append(src.home))
+            t.start()
+            t.join()
+            seen.append(("other-thread", nested[0]))
+        seen.append(src.home)
+
+    got = []
+    worker(got)
+    assert got == ["https://base.test/", "https://alt.test/",
+                   ("other-thread", "https://base.test/"), "https://base.test/"]
+    assert src.home == "https://base.test/"
+
+
+def test_mirror_fallback_does_not_touch_shared_home_before_verified(nr, clean_settings):
+    """镜像请求还在验证中时，别的线程读到的仍是原主域；只有验证成功才提交全局主域。"""
+    import threading
+
+    in_flight = threading.Event()
+    release = threading.Event()
+    observed = {}
+
+    class SlowMirror(nr.BookSource):
+        key = "slow_mirror"
+        name = "慢镜像（内置）"
+        home = "https://www.slow-a.com"
+        referer = "https://www.slow-a.com/"
+        mobile = "https://m.slow-a.com"
+
+        def search(self, keyword, page=1):
+            if "slow-a" in self.home:
+                raise nr.SourceError("slow-a 挂了")
+            in_flight.set()
+            release.wait(2.0)
+            observed["mirror_home_seen"] = self.home
+            return nr.SearchPage([nr.BookHit("书", self.home + "/info-1/")], 1, 1)
+
+    src = SlowMirror()
+    src.mirror_homes = ("https://www.slow-b.com",)
+    nr._install_mirror_fallback(src)
+
+    result = {}
+
+    def call():
+        try:
+            result["page"] = src.search("x")
+        except Exception as e:
+            result["err"] = e
+
+    t = threading.Thread(target=call)
+    t.start()
+    assert in_flight.wait(2.0)
+    # 镜像请求还没确认成功：另一个线程读共享 home，必须还是原主域
+    observed["shared_home_during"] = src.home
+    observed["shared_referer_during"] = src.referer
+    observed["shared_mobile_during"] = src.mobile
+    release.set()
+    t.join(3.0)
+    assert "err" not in result and result.get("page") is not None
+    assert observed["mirror_home_seen"] == "https://www.slow-b.com"
+    assert observed["shared_home_during"] == "https://www.slow-a.com"
+    assert observed["shared_referer_during"] == "https://www.slow-a.com/"
+    assert observed["shared_mobile_during"] == "https://m.slow-a.com"
+    # 验证成功后一次性提交
+    assert src.home == "https://www.slow-b.com"
+    assert src.referer == "https://www.slow-b.com/"
+    assert src.mobile == "https://m.slow-b.com"
+    assert list(src.mirror_homes) == ["https://www.slow-a.com"]
+    assert nr.SETTINGS.value("sources/slow_mirror/base", "", type=str) == "https://www.slow-b.com"
+
+
+def test_mirror_fallback_failure_leaves_no_global_trace(nr, clean_settings):
+    """所有镜像都失败：共享 home / referer / mirror_homes / 设置都不被改动（也无需回滚）。"""
+    import threading
+
+    class AlwaysFail(nr.BookSource):
+        key = "always_fail2"
+        name = "全挂2（内置）"
+        home = "https://fail-a.example/"
+        referer = "https://fail-a.example/"
+
+        def search(self, keyword, page=1):
+            raise nr.SourceError("失败")
+
+    src = AlwaysFail()
+    src.mirror_homes = ("https://fail-b.example", "https://fail-c.example")
+    nr._install_mirror_fallback(src)
+    errors = []
+
+    def call():
+        try:
+            src.search("x")
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=call) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(3.0)
+    assert len(errors) == 4
+    assert src.home == "https://fail-a.example/"
+    assert src.referer == "https://fail-a.example/"
+    assert list(src.mirror_homes) == ["https://fail-b.example", "https://fail-c.example"]
+    assert nr.SETTINGS.value("sources/always_fail2/base", "", type=str) == ""
+
+
 # ---------------- 聚合搜索 ----------------
 
 def test_search_all_thread_reports_each_source(nr, app, clean_settings, fake_sources):
