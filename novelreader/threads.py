@@ -358,9 +358,10 @@ class UpdateCheckThread(QThread):
             self.done.emit(True, info, "")
 
 class UpdateDownloadThread(QThread):
-    """后台下载 Release 更新包（进度按字节回报，可取消）。"""
+    """后台下载 Release 更新包（进度按字节回报，可取消；换下载源时回报一句说明）。"""
 
     progress = Signal(int, int)  # 已下载字节 / 总字节（总字节未知时为 0）
+    note = Signal(str)  # 当前下载源说明（官方 / 镜像 xxx）
     done = Signal(bool, str, str)  # 成功 / 本地文件路径 / 错误
 
     def __init__(self, asset, dest, parent=None):
@@ -377,7 +378,8 @@ class UpdateDownloadThread(QThread):
             path = update.download_update_asset(
                 self.asset, self.dest,
                 progress=lambda done, total: self.progress.emit(int(done), int(total)),
-                cancel=lambda: self._cancel)
+                cancel=lambda: self._cancel,
+                note=lambda text: self.note.emit(str(text)))
         except Exception as e:
             # 取消时也要回报，界面才能收尾（关进度框、允许下次再下载）
             self.done.emit(False, "", str(e))

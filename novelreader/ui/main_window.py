@@ -1891,7 +1891,9 @@ class MainWindow(QWidget):
         dlg.setWindowModality(Qt.NonModal)
         dlg.setValue(0)
         self._update_dl_dialog = dlg
+        self._update_dl_source = ""
         thread.progress.connect(self._on_update_dl_progress)
+        thread.note.connect(self._on_update_dl_note)
         dlg.canceled.connect(self._cancel_update_download)
         thread.done.connect(self._on_update_dl_done)
         thread.start()
@@ -1913,11 +1915,23 @@ class MainWindow(QWidget):
             n /= 1024.0
         return "%.1f GB" % n
 
+    def _on_update_dl_note(self, message):
+        """下载源切换（官方 ⇄ 国内镜像）时更新提示文字。"""
+        self._update_dl_source = str(message or "")
+        dlg = getattr(self, "_update_dl_dialog", None)
+        if dlg is None:
+            return
+        try:
+            dlg.setLabelText(self._update_dl_source)
+        except RuntimeError:
+            pass
+
     def _on_update_dl_progress(self, done, total):
         dlg = getattr(self, "_update_dl_dialog", None)
         if dlg is None:
             return
-        text = "正在下载更新包… %s" % self._fmt_bytes(done)
+        head = getattr(self, "_update_dl_source", "") or "正在下载更新包…"
+        text = "%s 已下载 %s" % (head, self._fmt_bytes(done))
         if total > 0:
             dlg.setMaximum(100)
             dlg.setValue(int(done * 100 / total))

@@ -40,7 +40,14 @@
 - 命令面板（`Ctrl+K`）、窗口标题可伪装为文档名
 - 单实例运行（第二次启动会唤出已有窗口；若锁冲突无法唤出会询问「仍然启动 / 退出」，不会静默并行）、异常自动落盘日志（`%APPDATA%\MinimalReader\logs`）、首次启动引导
 - 设置写入防抖：拖动字体、亮度、侧栏宽度等连续操作只写一次 `settings.json`，退出前强制落盘
-- 自动更新：启动时后台查询 GitHub Releases 最新版本（可在设置里关闭），也可手动「检查更新」；发现新版本可直接在程序里下载（走 `api.github.com` 的附件端点，避开直连 github.com 超时）、校验 SHA-256，再一键替换当前 exe 并重启（旧文件改名 `.old`，下次启动自动删除）；也可以照旧打开 Releases 页面手动下载
+- 自动更新：启动时后台查询 GitHub Releases 最新版本（可在设置里关闭），也可手动「检查更新」；发现新版本可直接在程序里下载、校验 SHA-256，再一键替换当前 exe 并重启（旧文件改名 `.old`，下次启动自动删除）；也可以照旧打开 Releases 页面手动下载
+- 更新下载源按顺序回退，进度框会显示当前用的是哪一个：**官方**（`api.github.com` 附件端点 → `github.com` 原始链接）→ **国内镜像**（前缀 + `github.com` 下载链接，如 `https://ghproxy.net/https://github.com/...`）。镜像站换域名很勤，可在 `settings.json` 的 `update/mirrors` 里改前缀列表（JSON 数组，`[]` 表示只用官方）；所有下载源共用 Release 里的 SHA-256，镜像传坏或被篡改都会校验失败并自动换下一个源
+
+```json
+{
+  "update/mirrors": ["https://ghproxy.net/", "https://gh.ddlc.top/"]
+}
+```
 
 ## 直接使用
 

@@ -291,6 +291,184 @@ def test_download_update_asset_rejects_bad_digest_or_short_file(nr, tmp_path, mo
     assert "没有下载地址" in str(ei.value)
 
 
+# ---------------- 国内镜像回退 ----------------
+
+
+def _route_chunks(routes, calls, error):
+    """按域名决定每个下载源返回什么（bytes 内容 / 异常实例）；没配置的按 error 失败。"""
+    def gen(url, headers, timeout):
+        calls.append((url, dict(headers)))
+        host = url.split("/")[2]
+        item = routes.get(host, error)
+        if isinstance(item, Exception):
+            raise item
+        for i in range(0, len(item), 8):
+            yield item[i:i + 8]
+    return gen
+
+
+def test_asset_candidates_official_then_mirrors(nr, clean_settings):
+    import novelreader.update as update_mod
+
+    direct = "https://github.com/o/r/releases/download/v1.0/NovelReader-Portable.exe"
+    asset = {"name": "NovelReader-Portable.exe", "id": 9, "url": direct,
+             "api_url": "https://api.github.com/repos/o/r/releases/assets/9"}
+    cands = update_mod.asset_candidates(asset, mirrors=["https://m1.test/", "https://m2.test"])
+    assert [c["label"] for c in cands] == ["GitHub 官方", "GitHub 官方", "m1.test", "m2.test"]
+    assert cands[0]["url"].endswith("/releases/assets/9") and cands[0]["api"] is True
+    assert cands[1]["url"] == direct and cands[1]["api"] is False
+    assert cands[2]["url"] == "https://m1.test/" + direct  # 镜像 = 前缀 + github.com 原始链接
+    assert len({c["url"] for c in cands}) == 4
+
+    # 只有 API 端点、没有 github.com 原始链接时拼不出镜像地址
+    only_api = {"api_url": "https://api.github.com/repos/o/r/releases/assets/9"}
+    cands = update_mod.asset_candidates(only_api)
+    assert len(cands) == 1 and cands[0]["api"] is True
+
+
+def test_update_mirrors_can_be_overridden_or_disabled(nr, clean_settings):
+    import novelreader.update as update_mod
+
+    assert update_mod.update_mirrors() == list(nr.UPDATE_MIRROR_PREFIXES)
+    nr.SETTINGS.setValue(update_mod.MIRRORS_KEY,
+                         json.dumps(["https://mirror.test", "https://m2.test/"]))
+    assert update_mod.update_mirrors() == ["https://mirror.test/", "https://m2.test/"]
+
+    nr.SETTINGS.setValue(update_mod.MIRRORS_KEY, "[]")  # 关掉镜像，只用官方
+    assert update_mod.update_mirrors() == []
+    asset = {"url": "https://github.com/o/r/releases/download/v1/u.exe"}
+    assert [c["label"] for c in update_mod.asset_candidates(asset)] == ["GitHub 官方"]
+
+    nr.SETTINGS.setValue(update_mod.MIRRORS_KEY, "not json")  # 写坏了退回内置默认
+    assert update_mod.update_mirrors() == list(nr.UPDATE_MIRROR_PREFIXES)
+
+
+def test_download_falls_back_to_mirror_when_official_fails(nr, clean_settings, tmp_path,
+                                                            monkeypatch):
+    import hashlib
+
+    import novelreader.update as update_mod
+
+    payload = b"m" * 64
+    direct = "https://github.com/o/r/releases/download/v1/u.exe"
+    asset = {"name": "u.exe", "size": len(payload), "url": direct,
+             "digest": "sha256:" + hashlib.sha256(payload).hexdigest()}
+    nr.SETTINGS.setValue(update_mod.MIRRORS_KEY,
+                         json.dumps(["https://dead.test/", "https://good.test/"]))
+    calls = []
+    monkeypatch.setattr(
+        update_mod, "_iter_asset_chunks",
+        _route_chunks({"good.test": payload}, calls, nr.SourceError("连接被重置")))
+    notes = []
+    dest = tmp_path / "u.exe"
+    out = update_mod.download_update_asset(asset, str(dest), note=notes.append)
+    assert out == str(dest) and dest.read_bytes() == payload
+    assert [u for u, _h in calls] == [direct,
+                                      "https://dead.test/" + direct,
+                                      "https://good.test/" + direct]
+    assert "第 2/3 个下载源" in notes[1] and "dead.test" in notes[1]
+    assert notes[-1].startswith("正在从 good.test 下载")
+    assert not os.path.exists(str(dest) + ".part")
+
+
+def test_download_skips_mirror_serving_wrong_bytes(nr, clean_settings, tmp_path, monkeypatch):
+    """镜像传坏/被篡改：SHA-256 不一致就换下一个下载源，最终拿到正确文件。"""
+    import hashlib
+
+    import novelreader.update as update_mod
+
+    payload = b"g" * 64
+    direct = "https://github.com/o/r/releases/download/v1/u.exe"
+    asset = {"name": "u.exe", "size": len(payload), "url": direct,
+             "digest": "sha256:" + hashlib.sha256(payload).hexdigest()}
+    nr.SETTINGS.setValue(update_mod.MIRRORS_KEY,
+                         json.dumps(["https://corrupt.test/", "https://ok.test/"]))
+    calls = []
+    monkeypatch.setattr(
+        update_mod, "_iter_asset_chunks",
+        _route_chunks({"corrupt.test": b"x" * 64, "ok.test": payload},
+                      calls, nr.SourceError("连接超时")))
+    dest = tmp_path / "u.exe"
+    out = update_mod.download_update_asset(asset, str(dest))
+    assert dest.read_bytes() == payload
+    assert out == str(dest)
+    hosts = [u.split("/")[2] for u, _h in calls]
+    assert hosts[-1] == "ok.test" and "corrupt.test" in hosts
+    assert not os.path.exists(str(dest) + ".part")
+
+
+def test_download_reports_tried_sources_when_all_fail(nr, clean_settings, tmp_path, monkeypatch):
+    import novelreader.update as update_mod
+
+    direct = "https://github.com/o/r/releases/download/v1/u.exe"
+    asset = {"name": "u.exe", "size": 16, "url": direct, "digest": ""}
+    nr.SETTINGS.setValue(update_mod.MIRRORS_KEY, json.dumps(["https://m1.test/"]))
+    calls = []
+    monkeypatch.setattr(update_mod, "_iter_asset_chunks",
+                        _route_chunks({}, calls, nr.SourceError("连接被重置")))
+    dest = tmp_path / "u.exe"
+    with pytest.raises(nr.SourceError) as ei:
+        update_mod.download_update_asset(asset, str(dest))
+    msg = str(ei.value)
+    assert "已尝试 2 个下载源" in msg and "连接被重置" in msg
+    assert [u.split("/")[2] for u, _h in calls] == ["github.com", "m1.test"]
+    assert not dest.exists() and not os.path.exists(str(dest) + ".part")
+
+
+def test_update_download_thread_reports_source_notes(nr, app, clean_settings, tmp_path,
+                                                     monkeypatch):
+    import hashlib
+
+    import novelreader.update as update_mod
+
+    from novelreader.threads import UpdateDownloadThread
+
+    payload = b"t" * 48
+    direct = "https://github.com/o/r/releases/download/v1/u.exe"
+    asset = {"name": "u.exe", "url": direct, "size": len(payload),
+             "digest": "sha256:" + hashlib.sha256(payload).hexdigest()}
+    nr.SETTINGS.setValue(update_mod.MIRRORS_KEY, json.dumps(["https://ok.test/"]))
+    calls = []
+    monkeypatch.setattr(
+        update_mod, "_iter_asset_chunks",
+        _route_chunks({"ok.test": payload}, calls, nr.SourceError("连接被重置")))
+    thread = UpdateDownloadThread(asset, str(tmp_path / "u.exe"))
+    notes = []
+    done = []
+    thread.note.connect(notes.append)
+    thread.done.connect(lambda ok, path, err: done.append((ok, path, err)))
+    thread.run()
+    assert done and done[0][0] is True, done
+    assert len(notes) == 2
+    assert "GitHub 官方" in notes[0] and "ok.test" in notes[1]
+
+
+def test_progress_dialog_shows_download_source(nr, app, window, monkeypatch):
+    class _Dlg:
+        def __init__(self):
+            self.texts = []
+            self.maximum = None
+            self.value = None
+
+        def setLabelText(self, text):
+            self.texts.append(text)
+
+        def setMaximum(self, v):
+            self.maximum = v
+
+        def setValue(self, v):
+            self.value = v
+
+    dlg = _Dlg()
+    window._update_dl_dialog = dlg
+    window._on_update_dl_note("正在从 ghproxy.net 下载更新包（第 3/4 个下载源）…")
+    assert dlg.texts[-1].startswith("正在从 ghproxy.net")
+    window._on_update_dl_progress(1024 * 1024, 4 * 1024 * 1024)
+    assert "ghproxy.net" in dlg.texts[-1]
+    assert "1.0 MB" in dlg.texts[-1] and "4.0 MB" in dlg.texts[-1]
+    assert dlg.maximum == 100 and dlg.value == 25
+
+
 def test_replace_executable_swaps_and_cleans_old(nr, tmp_path):
     from novelreader.update import cleanup_old_executable, replace_executable
 

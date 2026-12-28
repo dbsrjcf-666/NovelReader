@@ -21,11 +21,21 @@
 import os
 
 APP_NAME = "NovelReader"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 __version__ = APP_VERSION
 
 UPDATE_REPO = "dbsrjcf-666/NovelReader"
 UPDATE_API_URL = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_RELEASES_URL = "https://github.com/%s/releases" % UPDATE_REPO
+
+# 更新包下载的国内镜像前缀（按顺序尝试）：镜像地址后面直接拼 github.com 的下载链接。
+# 官方直连失败时才用；镜像站换域名很勤，可在 settings.json 的 update/mirrors 里改，
+# 设成 [] 就只用官方地址。下载后有 SHA-256 校验兜底。
+UPDATE_MIRROR_PREFIXES = (
+    "https://gh.ddlc.top/",
+    "https://ghproxy.net/",
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+)
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0

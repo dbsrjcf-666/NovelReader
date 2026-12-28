@@ -1,27 +1,37 @@
-"""更新包处理：挑 Release 附件、流式下载、校验 SHA-256、替换可执行文件。
+"""更新包处理：挑 Release 附件、多下载源流式下载、校验 SHA-256、替换可执行文件。
 
-直连 github.com 在部分网络下会超时，所以优先走 api.github.com 的附件端点
-（`releases/assets/<id>`，带 Accept: application/octet-stream 会 302 到 CDN）。
+下载源顺序（前面的失败就自动换下一个）：
+    1. api.github.com 的附件端点（`releases/assets/<id>`，带 Accept: application/octet-stream
+       会 302 到 CDN；部分网络里它比 github.com 好连）
+    2. github.com 的原始下载链接
+    3. 国内镜像前缀 + 原始下载链接（如 https://ghproxy.net/https://github.com/...）
+所有下载源共用 Release 里的 SHA-256，镜像传坏或被篡改都会校验失败并自动换下一个。
 """
 
 import hashlib
+import json
 import os
 import shutil
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 try:
     import requests as _requests
 except Exception:
     _requests = None
+from . import UPDATE_MIRROR_PREFIXES
 from .net import HTTP_UA, SourceError
+from .settings import SETTINGS
 
 DOWNLOAD_TIMEOUT = 60
 
 DOWNLOAD_CHUNK = 256 * 1024
 
 PORTABLE_NAME = "NovelReader-Portable.exe"
+
+MIRRORS_KEY = "update/mirrors"  # settings.json 里可覆盖镜像前缀列表（JSON 数组；[] 表示只用官方）
 
 
 def pick_update_asset(assets):
@@ -45,9 +55,66 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def _asset_url(asset):
-    # 有 id 就走 API 端点，否则退回 browser_download_url
-    return str(asset.get("api_url") or asset.get("url") or "")
+def _norm_prefixes(items):
+    out = []
+    for item in items or []:
+        text = str(item or "").strip()
+        if not text or "://" not in text:
+            continue
+        text = text.rstrip("/") + "/"
+        if text not in out:
+            out.append(text)
+    return out
+
+
+def update_mirrors():
+    """当前生效的镜像前缀列表：settings.json 的 update/mirrors 优先，否则用内置默认。"""
+    try:
+        raw = str(SETTINGS.value(MIRRORS_KEY, "", type=str) or "").strip()
+    except Exception:
+        raw = ""
+    if raw:
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = None
+        if isinstance(data, list):
+            return _norm_prefixes(data)
+    return _norm_prefixes(UPDATE_MIRROR_PREFIXES)
+
+
+def asset_candidates(asset, mirrors=None):
+    """该附件可用的下载源：官方（API 端点 → github.com）在前，国内镜像依次在后。"""
+    asset = asset or {}
+    out = []
+    seen = set()
+
+    def add(url, label, api=False):
+        url = str(url or "").strip()
+        if not url or url in seen:
+            return
+        seen.add(url)
+        out.append({"url": url, "label": label, "api": bool(api)})
+
+    api_url = str(asset.get("api_url") or "")
+    direct = str(asset.get("url") or "")
+    if api_url:
+        add(api_url, "GitHub 官方", True)
+    if direct:
+        add(direct, "GitHub 官方")
+        # 镜像只代理 github.com 的下载链接，没有原始链接时拼不出镜像地址
+        prefixes = update_mirrors() if mirrors is None else _norm_prefixes(mirrors)
+        for prefix in prefixes:
+            label = urllib.parse.urlparse(prefix).netloc or prefix
+            add(prefix + direct, label)
+    return out
+
+
+def _asset_sha256(asset):
+    digest = str((asset or {}).get("digest") or "").strip().lower()
+    if digest.startswith("sha256:"):
+        return digest.split(":", 1)[1].strip()
+    return ""
 
 
 def _iter_asset_chunks(url, headers, timeout):
@@ -76,49 +143,73 @@ def _iter_asset_chunks(url, headers, timeout):
         raise SourceError("下载更新包失败：HTTP %s %s" % (e.code, e.reason))
 
 
-def download_update_asset(asset, dest, progress=None, cancel=None,
-                          timeout=DOWNLOAD_TIMEOUT):
-    """下载 Release 附件到 dest，先写 .part，校验通过后原子改名。
-
-    progress(done_bytes, total_bytes) 回报进度；cancel() 返回 True 时中止。
-    """
-    url = _asset_url(asset)
-    if not url:
-        raise SourceError("更新包没有下载地址，请到 Releases 页面手动下载")
+def _download_candidate(cand, part, total, sha256, progress, cancel, timeout):
+    """把单个下载源的内容下到 part，并做大小与 SHA-256 校验；失败抛 SourceError。"""
     headers = {"User-Agent": HTTP_UA}
-    if asset.get("id"):
+    if cand.get("api"):
         headers["Accept"] = "application/octet-stream"
-    total = int(asset.get("size") or 0)
+    hasher = hashlib.sha256()
+    done = 0
+    if cancel is not None and cancel():
+        raise SourceError("已取消下载更新包")
+    with open(part, "wb") as out:
+        for chunk in _iter_asset_chunks(cand["url"], headers, timeout):
+            if cancel is not None and cancel():
+                raise SourceError("已取消下载更新包")
+            out.write(chunk)
+            hasher.update(chunk)
+            done += len(chunk)
+            if progress is not None:
+                progress(done, total)
+    if total and done != total:
+        raise SourceError("更新包下载不完整（%d/%d 字节），请稍后重试" % (done, total))
+    if sha256 and hasher.hexdigest().lower() != sha256:
+        raise SourceError("更新包校验失败（SHA-256 不一致），请稍后重试")
+    return done
+
+
+def download_update_asset(asset, dest, progress=None, cancel=None,
+                          timeout=DOWNLOAD_TIMEOUT, note=None):
+    """依次尝试官方下载源与国内镜像，下载 Release 附件到 dest。
+
+    先写 .part，校验通过后原子改名。progress(done_bytes, total_bytes) 回报下载进度；
+    cancel() 返回 True 时中止；note(text) 在切换下载源时回报一句说明。
+    """
+    candidates = asset_candidates(asset)
+    if not candidates:
+        raise SourceError("更新包没有下载地址，请到 Releases 页面手动下载")
+    total = int((asset or {}).get("size") or 0)
+    sha256 = _asset_sha256(asset)
     part = str(dest) + ".part"
     folder = os.path.dirname(os.path.abspath(str(dest)))
     if folder:
         os.makedirs(folder, exist_ok=True)
-    hasher = hashlib.sha256()
-    done = 0
-    try:
-        with open(part, "wb") as out:
-            for chunk in _iter_asset_chunks(url, headers, timeout):
-                if cancel is not None and cancel():
-                    raise SourceError("已取消下载更新包")
-                out.write(chunk)
-                hasher.update(chunk)
-                done += len(chunk)
-                if progress is not None:
-                    progress(done, total)
-    except Exception:
-        _remove_quietly(part)
-        raise
-    if total and done != total:
-        _remove_quietly(part)
-        raise SourceError("更新包下载不完整（%d/%d 字节），请稍后重试" % (done, total))
-    digest = str(asset.get("digest") or "").strip().lower()
-    if digest.startswith("sha256:"):
-        want = digest.split(":", 1)[1].strip()
-        if want and hasher.hexdigest().lower() != want:
+
+    errors = []
+    for idx, cand in enumerate(candidates):
+        if cancel is not None and cancel():
             _remove_quietly(part)
-            raise SourceError("更新包校验失败（SHA-256 不一致），请稍后重试")
-    os.replace(part, dest)
-    return dest
+            raise SourceError("已取消下载更新包")
+        if note is not None:
+            try:
+                note("正在从 %s 下载更新包（第 %d/%d 个下载源）…"
+                     % (cand["label"], idx + 1, len(candidates)))
+            except Exception:
+                pass
+        try:
+            _download_candidate(cand, part, total, sha256, progress, cancel, timeout)
+        except Exception as e:
+            _remove_quietly(part)
+            if cancel is not None and cancel():
+                raise SourceError("已取消下载更新包")
+            errors.append("%s：%s" % (cand["label"], e))
+            continue
+        os.replace(part, dest)
+        return dest
+
+    last = errors[-1] if errors else "未知错误"
+    raise SourceError("更新包下载失败（已尝试 %d 个下载源）：%s"
+                      % (len(candidates), last))
 
 
 def replace_executable(downloaded, target=None):
