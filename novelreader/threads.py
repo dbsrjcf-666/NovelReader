@@ -406,6 +406,7 @@ class UpdateDownloadThread(QThread):
         self.asset = dict(asset or {})
         self.dest = str(dest)
         self._cancel = False
+        self.digest_verified = False  # 下载完成且 SHA-256 校验通过才置 True
 
     def cancel(self):
         self._cancel = True
@@ -424,6 +425,7 @@ class UpdateDownloadThread(QThread):
         if self._cancel:
             self.done.emit(False, "", "已取消下载更新包")
             return
+        self.digest_verified = bool(update.asset_sha256(self.asset))
         self.done.emit(True, path, "")
 
 def load_source_health():

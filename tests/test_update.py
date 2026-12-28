@@ -218,6 +218,32 @@ def test_update_checked_without_assets_only_offers_page(nr, app, window, monkeyp
     assert _FakeServices.opened == ["https://example.com/rel"]
 
 
+def test_update_checked_without_digest_or_exe_only_offers_page(nr, app, window, monkeypatch):
+    """sha256 缺失 / 只有 zip 压缩包时都不提供“下载新版本”，只给打开下载页。"""
+    _FakeServices.opened = []
+    monkeypatch.setattr(um_mod, "QDesktopServices", _FakeServices)
+    monkeypatch.setattr(um_mod, "QMessageBox", _FakeBox)
+    info = {"version": "v9.9.9", "notes": "", "url": "https://example.com/rel",
+            "assets": [{"name": "NovelReader-Portable.exe", "url": "https://x.test/a.exe",
+                        "size": 10, "digest": ""}]}
+    nr.SETTINGS.remove("app/last_update_prompted")
+    _FakeBox.pick = 0
+    window._on_update_checked(True, info, "", silent=False)
+    assert _FakeBox.instance.texts() == ["打开下载页", "稍后"]
+    assert "SHA-256" in _FakeBox.instance.info
+    assert _FakeServices.opened == ["https://example.com/rel"]
+
+    # 只有 zip 压缩包：不能自动安装，同样只给下载页
+    _FakeServices.opened.clear()
+    info2 = {"version": "v9.9.9", "notes": "", "url": "https://example.com/rel",
+             "assets": [{"name": "NovelReader-onedir-win64.zip", "url": "https://x.test/a.zip",
+                         "size": 10, "digest": "sha256:abc"}]}
+    nr.SETTINGS.remove("app/last_update_prompted")
+    window._on_update_checked(True, info2, "", silent=False)
+    assert _FakeBox.instance.texts() == ["打开下载页", "稍后"]
+    assert _FakeServices.opened == ["https://example.com/rel"]
+
+
 def test_update_check_failure_offers_releases_page(nr, app, window, monkeypatch):
     """检查更新失败（例如 api.github.com 连不上）：给一个明确的“打开 Releases 页面”入口。"""
     _FakeServices.opened = []
@@ -273,9 +299,12 @@ def test_download_update_asset_verifies_digest(nr, tmp_path, monkeypatch):
 
 
 def test_download_update_asset_rejects_bad_digest_or_short_file(nr, tmp_path, monkeypatch):
+    import hashlib
+
     import novelreader.update as update_mod
 
     payload = b"z" * 32
+    good_digest = "sha256:" + hashlib.sha256(payload).hexdigest()
     monkeypatch.setattr(update_mod, "_iter_asset_chunks", _chunks(payload))
     dest = tmp_path / "u.exe"
 
@@ -287,14 +316,14 @@ def test_download_update_asset_rejects_bad_digest_or_short_file(nr, tmp_path, mo
     assert not dest.exists() and not os.path.exists(str(dest) + ".part")
 
     short = {"name": "u.exe", "url": "https://x.test/u.exe",
-             "size": len(payload) + 10, "digest": ""}
+             "size": len(payload) + 10, "digest": good_digest}
     with pytest.raises(nr.SourceError) as ei:
         update_mod.download_update_asset(short, str(dest))
     assert "不完整" in str(ei.value)
     assert not dest.exists()
 
     cancelled = {"name": "u.exe", "url": "https://x.test/u.exe",
-                 "size": len(payload), "digest": ""}
+                 "size": len(payload), "digest": good_digest}
     with pytest.raises(nr.SourceError) as ei:
         update_mod.download_update_asset(cancelled, str(dest), cancel=lambda: True)
     assert "取消" in str(ei.value)
@@ -304,6 +333,24 @@ def test_download_update_asset_rejects_bad_digest_or_short_file(nr, tmp_path, mo
     with pytest.raises(nr.SourceError) as ei:
         update_mod.download_update_asset(no_url, str(dest))
     assert "没有下载地址" in str(ei.value)
+
+
+def test_download_update_asset_requires_digest(nr, tmp_path, monkeypatch):
+    """Release 没声明 SHA-256：直接拒绝下载，不能“无校验也算成功”。"""
+    import novelreader.update as update_mod
+
+    calls = []
+    monkeypatch.setattr(update_mod, "_iter_asset_chunks",
+                        lambda url, headers, timeout: calls.append(url))
+    dest = tmp_path / "u.exe"
+    asset = {"name": "NovelReader-Portable.exe",
+             "url": "https://github.com/o/r/releases/download/v1/NovelReader-Portable.exe",
+             "size": 32, "digest": ""}
+    with pytest.raises(nr.SourceError) as ei:
+        update_mod.download_update_asset(asset, str(dest))
+    assert "SHA-256" in str(ei.value) and "手动下载" in str(ei.value)
+    assert calls == []  # 没有校验信息就一次网络请求都不发
+    assert not dest.exists()
 
 
 # ---------------- 国内镜像回退 ----------------
@@ -416,7 +463,7 @@ def test_download_reports_tried_sources_when_all_fail(nr, clean_settings, tmp_pa
     import novelreader.update as update_mod
 
     direct = "https://github.com/o/r/releases/download/v1/u.exe"
-    asset = {"name": "u.exe", "size": 16, "url": direct, "digest": ""}
+    asset = {"name": "u.exe", "size": 16, "url": direct, "digest": "sha256:" + "0" * 64}
     nr.SETTINGS.setValue(update_mod.MIRRORS_KEY, json.dumps(["https://m1.test/"]))
     calls = []
     monkeypatch.setattr(update_mod, "_iter_asset_chunks",
@@ -583,14 +630,102 @@ def test_replace_executable_rolls_back_on_failure(nr, tmp_path, monkeypatch):
     def boom(*a, **k):
         raise OSError("磁盘满了")
 
-    monkeypatch.setattr(update_mod.shutil, "move", boom)
+    monkeypatch.setattr(update_mod.shutil, "copyfile", boom)
     with pytest.raises(nr.SourceError) as ei:
         update_mod.replace_executable(str(downloaded), str(target))
     assert "替换程序文件失败" in str(ei.value)
     assert target.read_bytes() == b"old-binary"  # 回滚：程序还能照常启动
+    assert not (tmp_path / "NovelReader.exe.new").exists()
+    assert downloaded.exists()  # 失败时下载包保留，可以手动复制过去
+
+
+def test_replace_executable_rolls_back_when_swap_fails(nr, tmp_path, monkeypatch):
+    """原 exe 已改名成 .old 后，把 .new 换上去失败：必须恢复旧文件，不能看 target 是否存在。"""
+    import novelreader.update as update_mod
+
+    target = tmp_path / "NovelReader.exe"
+    target.write_bytes(b"old-binary")
+    downloaded = tmp_path / "new.exe"
+    downloaded.write_bytes(b"new-binary")
+    real_replace = update_mod.os.replace
+
+    def fake_replace(src, dst):
+        if str(src).endswith(".new"):
+            raise OSError("换名失败")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(update_mod.os, "replace", fake_replace)
+    with pytest.raises(nr.SourceError) as ei:
+        update_mod.replace_executable(str(downloaded), str(target))
+    assert "替换程序文件失败" in str(ei.value)
+    assert target.read_bytes() == b"old-binary"
+    assert not (tmp_path / "NovelReader.exe.old").exists()
+    assert not (tmp_path / "NovelReader.exe.new").exists()
+
+
+def test_replace_executable_rejects_truncated_copy(nr, tmp_path, monkeypatch):
+    """跨盘复制只写了一半：校验大小不一致就中止，旧程序原封不动。"""
+    import novelreader.update as update_mod
+
+    target = tmp_path / "NovelReader.exe"
+    target.write_bytes(b"old-binary")
+    downloaded = tmp_path / "new.exe"
+    downloaded.write_bytes(b"new-binary")
+    real_copy = update_mod.shutil.copyfile
+
+    def short_copy(src, dst):
+        real_copy(src, dst)
+        with open(dst, "wb") as f:  # 模拟只落盘了一半
+            f.write(b"new-")
+
+    monkeypatch.setattr(update_mod.shutil, "copyfile", short_copy)
+    with pytest.raises(nr.SourceError) as ei:
+        update_mod.replace_executable(str(downloaded), str(target))
+    assert "替换程序文件失败" in str(ei.value)
+    assert target.read_bytes() == b"old-binary"
+    assert not (tmp_path / "NovelReader.exe.new").exists()
+
+
+def test_pick_update_asset_only_accepts_exe(nr):
+    import novelreader.update as update_mod
+
+    zip_only = [{"name": "NovelReader-onedir-win64.zip", "digest": "sha256:a"}]
+    assert update_mod.pick_update_asset(zip_only) is None  # 压缩包不能自动安装
+    both = [{"name": "NovelReader-onedir-win64.zip"},
+            {"name": "NovelReader-Portable.exe"}]
+    assert update_mod.pick_update_asset(both)["name"] == "NovelReader-Portable.exe"
+    other_exe = [{"name": "NovelReader-onedir-win64.zip"}, {"name": "NovelReader.exe"}]
+    assert update_mod.pick_update_asset(other_exe)["name"] == "NovelReader.exe"
+    assert update_mod.pick_update_asset([]) is None
+
+
+def test_auto_install_block_reason(nr, monkeypatch):
+    import novelreader.update as update_mod
+
+    portable = {"name": "NovelReader-Portable.exe"}
+    zip_asset = {"name": "NovelReader-onedir-win64.zip"}
+    monkeypatch.delattr(update_mod.sys, "frozen", raising=False)
+    assert "源码" in update_mod.auto_install_block_reason(portable, "x.exe")
+
+    monkeypatch.setattr(update_mod.sys, "frozen", True, raising=False)
+    monkeypatch.delattr(update_mod.sys, "_MEIPASS", raising=False)
+    # 单文件便携版：可以自动替换
+    assert update_mod.auto_install_block_reason(portable, "NovelReader-Portable.exe") == ""
+    # zip 永远不自动安装
+    assert ".exe" in update_mod.auto_install_block_reason(zip_asset, "a.zip")
+
+    # 文件夹版（onedir）：不能用单文件便携版覆盖
+    exe_dir = os.path.join(str(nr._TEST_TMP), "app")
+    monkeypatch.setattr(update_mod.sys, "_MEIPASS", os.path.join(exe_dir, "_internal"),
+                        raising=False)
+    reason = update_mod.auto_install_block_reason(
+        portable, "NovelReader-Portable.exe", executable=os.path.join(exe_dir, "NovelReader.exe"))
+    assert "onedir" in reason and "zip" in reason
 
 
 def test_update_download_thread_reports_done(nr, app, tmp_path, monkeypatch):
+    import hashlib
+
     import novelreader.update as update_mod
 
     from novelreader.threads import UpdateDownloadThread
@@ -598,7 +733,7 @@ def test_update_download_thread_reports_done(nr, app, tmp_path, monkeypatch):
     payload = b"p" * 40
     monkeypatch.setattr(update_mod, "_iter_asset_chunks", _chunks(payload))
     asset = {"name": "u.exe", "url": "https://x.test/u.exe", "size": len(payload),
-             "digest": ""}
+             "digest": "sha256:" + hashlib.sha256(payload).hexdigest()}
     thread = UpdateDownloadThread(asset, str(tmp_path / "u.exe"))
     progress = []
     done = []
@@ -608,6 +743,7 @@ def test_update_download_thread_reports_done(nr, app, tmp_path, monkeypatch):
     assert done and done[0][0] is True, done
     assert done[0][1].endswith("u.exe") and os.path.isfile(done[0][1])
     assert progress and progress[-1] == (len(payload), len(payload))
+    assert thread.digest_verified is True  # 下载成功即已通过 SHA-256 校验
 
 
 def test_download_done_prompts_install_and_opens_folder(nr, app, window, tmp_path, monkeypatch):
@@ -616,6 +752,7 @@ def test_download_done_prompts_install_and_opens_folder(nr, app, window, tmp_pat
     _FakeServices.opened = []
     monkeypatch.setattr(um_mod, "QDesktopServices", _FakeServices)
     window._update_dl_info = {"version": "v9.9.9"}
+    window._update_dl_asset = {"name": "NovelReader-Portable.exe", "digest": "sha256:abc"}
     path = tmp_path / "NovelReader-Portable.exe"
     path.write_bytes(b"x")
 
@@ -631,10 +768,46 @@ def test_download_done_install_when_frozen(nr, app, window, tmp_path, monkeypatc
     installed = []
     monkeypatch.setattr(window, "_install_update", lambda path: installed.append(path))
     window._update_dl_info = {"version": "v9.9.9"}
+    window._update_dl_asset = {"name": "NovelReader-Portable.exe", "digest": "sha256:abc"}
     _FakeBox.pick = 0  # “立即替换并重启”
     window._on_update_dl_done(True, str(tmp_path / "NovelReader-Portable.exe"), "")
     assert _FakeBox.instance.texts() == ["立即替换并重启", "打开所在文件夹", "关闭"]
     assert installed and installed[0].endswith("NovelReader-Portable.exe")
+
+
+def test_download_done_without_digest_never_offers_install(nr, app, window, tmp_path, monkeypatch):
+    """没有 SHA-256 校验信息的更新包：即使已下载也不提供“立即替换并重启”。"""
+    warnings = []
+    monkeypatch.setattr(_FakeBox, "warning",
+                        staticmethod(lambda *a, **k: warnings.append(a)), raising=False)
+    monkeypatch.setattr(um_mod, "QMessageBox", _FakeBox)
+    monkeypatch.setattr(um_mod.sys, "frozen", True, raising=False)
+    installed = []
+    monkeypatch.setattr(window, "_install_update", lambda path: installed.append(path))
+    window._update_dl_info = {"version": "v9.9.9"}
+    window._update_dl_asset = {"name": "NovelReader-Portable.exe", "digest": ""}
+    window._on_update_dl_done(True, str(tmp_path / "NovelReader-Portable.exe"), "")
+    assert installed == []
+    assert len(warnings) == 1 and "SHA-256" in warnings[0][2]
+
+
+def test_download_done_onedir_refuses_portable_replace(nr, app, window, tmp_path, monkeypatch):
+    """文件夹版（onedir）不能用单文件便携版覆盖：只给“打开所在文件夹”，并说明原因。"""
+    monkeypatch.setattr(um_mod, "QMessageBox", _FakeBox)
+    monkeypatch.setattr(um_mod.sys, "frozen", True, raising=False)
+    exe_dir = tmp_path / "NovelReader"
+    exe_dir.mkdir()
+    monkeypatch.setattr(um_mod.sys, "_MEIPASS", str(exe_dir / "_internal"), raising=False)
+    monkeypatch.setattr(um_mod.sys, "executable", str(exe_dir / "NovelReader.exe"))
+    installed = []
+    monkeypatch.setattr(window, "_install_update", lambda path: installed.append(path))
+    window._update_dl_info = {"version": "v9.9.9"}
+    window._update_dl_asset = {"name": "NovelReader-Portable.exe", "digest": "sha256:abc"}
+    _FakeBox.pick = 0
+    window._on_update_dl_done(True, str(tmp_path / "NovelReader-Portable.exe"), "")
+    assert _FakeBox.instance.texts() == ["打开所在文件夹", "关闭"]
+    assert "onedir" in _FakeBox.instance.info
+    assert installed == []
 
 
 def test_download_failed_shows_warning_but_cancel_is_silent(nr, app, window, monkeypatch):
@@ -654,7 +827,8 @@ def test_update_download_thread_cancel_reports_done(nr, app, tmp_path, monkeypat
     from novelreader.threads import UpdateDownloadThread
 
     monkeypatch.setattr(update_mod, "_iter_asset_chunks", _chunks(b"c" * 32))
-    asset = {"name": "u.exe", "url": "https://x.test/u.exe", "size": 32, "digest": ""}
+    asset = {"name": "u.exe", "url": "https://x.test/u.exe", "size": 32,
+             "digest": "sha256:" + "0" * 64}
     thread = UpdateDownloadThread(asset, str(tmp_path / "u.exe"))
     thread.cancel()
     done = []

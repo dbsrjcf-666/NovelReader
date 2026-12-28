@@ -11,7 +11,8 @@ from ..logs import log_note
 from ..paths import _app_data_dir
 from ..settings import SETTINGS
 from ..threads import UpdateCheckThread, UpdateDownloadThread
-from ..update import pick_update_asset, replace_executable
+from ..update import (
+    asset_sha256, auto_install_block_reason, pick_update_asset, replace_executable)
 
 
 class UpdateMixin:
@@ -83,10 +84,15 @@ class UpdateMixin:
         box.setWindowTitle("发现新版本")
         box.setIcon(QMessageBox.Information)
         box.setText("发现新版本 %s（当前 %s）" % (version, APP_VERSION))
-        box.setInformativeText(notes or "是否下载新版本？")
+        body = notes or "是否下载新版本？"
         download_btn = None
-        if asset is not None:
+        if asset is not None and asset_sha256(asset):
             download_btn = box.addButton("下载新版本", QMessageBox.AcceptRole)
+        elif asset is not None:
+            # 更新包会替换程序自身：缺少 SHA-256 校验信息时不提供自动下载安装
+            body += ("\n\n这个版本的更新包缺少 SHA-256 校验信息，程序不会自动下载安装；"
+                     "请打开下载页手动下载。")
+        box.setInformativeText(body)
         open_btn = box.addButton("打开下载页", QMessageBox.ActionRole)
         box.addButton("稍后", QMessageBox.RejectRole)
         box.exec()
@@ -114,6 +120,7 @@ class UpdateMixin:
         name = os.path.basename(str(asset.get("name") or "NovelReader-update.exe"))
         dest = os.path.join(self._update_download_dir(), name)
         self._update_dl_info = info
+        self._update_dl_asset = asset
         thread = UpdateDownloadThread(asset, dest, self)
         self._update_dl_thread = thread
         dlg = QProgressDialog("正在下载 %s …" % name, "取消", 0, 100, self)
@@ -189,16 +196,31 @@ class UpdateMixin:
             except RuntimeError:
                 pass
         info = getattr(self, "_update_dl_info", None) or {}
+        asset = getattr(self, "_update_dl_asset", None) or {}
+        self._update_dl_info = None
+        self._update_dl_asset = None
         if not ok:
             if err and "取消" not in str(err):
                 QMessageBox.warning(
                     self, "下载新版本",
                     "下载更新包失败：\n%s\n\n可以稍后重试，或打开 Releases 页面手动下载。" % err)
             return
-        self._prompt_install_update(info, path)
+        verified = None
+        if thread is not None and hasattr(thread, "digest_verified"):
+            verified = bool(thread.digest_verified)
+        if verified is None:
+            verified = bool(asset_sha256(asset))
+        if not verified:
+            QMessageBox.warning(
+                self, "下载新版本",
+                "更新包缺少 SHA-256 校验信息，没有做完整性校验，程序不会自动替换。\n"
+                "文件已保留：%s\n\n请打开 Releases 页面手动下载安装。" % path)
+            return
+        self._prompt_install_update(info, path, asset)
 
-    def _prompt_install_update(self, info, path):
-        can_replace = bool(getattr(sys, "frozen", False))
+    def _prompt_install_update(self, info, path, asset=None):
+        reason = auto_install_block_reason(asset, path)
+        can_replace = not reason
         box = QMessageBox(self)
         box.setWindowTitle("更新已下载")
         box.setIcon(QMessageBox.Information)
@@ -207,8 +229,7 @@ class UpdateMixin:
             "文件：%s\n\n%s" % (
                 path,
                 "可以直接替换当前程序并重启（旧文件改名成 .old，下次启动自动删除）。"
-                if can_replace else
-                "当前是源码方式运行，不会自动替换：请关闭程序后手动使用这个文件。"))
+                if can_replace else reason))
         install_btn = None
         if can_replace:
             install_btn = box.addButton("立即替换并重启", QMessageBox.AcceptRole)
