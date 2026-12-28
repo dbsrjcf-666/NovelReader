@@ -353,9 +353,11 @@ class MainWindow(ShelfMixin, StealthMixin, UpdateMixin, BookUpdateMixin, QWidget
         sp.category_deleted.connect(self.delete_shelf_category)
         sp.clear_cache.connect(self.clear_shelf_cache)
         sp.update_requested.connect(self.check_book_update)
+        sp.delete_requested.connect(self.delete_book)
         self.side_panel.detail_page.action_requested.connect(self._on_detail_start)
         self.side_panel.detail_page.back_requested.connect(self._on_detail_back)
         self.side_panel.detail_page.update_requested.connect(self.check_book_update)
+        self.side_panel.detail_page.delete_requested.connect(self.delete_book)
 
     def _apply_window_size(self, w, h):
         w = max(MIN_W, min(2560, w))

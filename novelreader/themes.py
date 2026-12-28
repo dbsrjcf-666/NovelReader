@@ -151,6 +151,8 @@ QPushButton#PrimaryBtn {
     padding: 7px 16px; font-weight: 600;
 }
 QPushButton#PrimaryBtn:hover { background: %(accent)s; }
+QPushButton#DangerBtn { color: #e5484d; }
+QPushButton#DangerBtn:hover { background: rgba(229, 72, 77, 0.16); }
 """
 
 def theme_qss(theme, cfg):

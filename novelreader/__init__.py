@@ -14,6 +14,7 @@
     book.py       Book（TXT / EPUB 解析与分段）
     threads.py    后台线程（搜索 / 下载 / 连载更新 / 探测 / 刷新目录 / 更新检查）与断点扫描
     book_update.py 连载书增量更新：章节对齐与只追加新章节
+    book_delete.py 删除本地书籍：文件、附属文件与阅读记录清理
     toc_cache.py  目录（TOC）持久化缓存（7 天 TTL）
     update.py     更新包多下载源、SHA-256 校验与替换可执行文件
     ui/           界面（主窗口 + 更新/隐身/书架 mixin、设置页、书架、网络搜书等）
@@ -23,7 +24,7 @@
 import os
 
 APP_NAME = "NovelReader"
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 __version__ = APP_VERSION
 
 UPDATE_REPO = "dbsrjcf-666/NovelReader"

@@ -15,6 +15,7 @@ class BookDetailPage(QWidget):
     action_requested = Signal(str, object)  # 文件路径 / 章节位置（None=按进度继续）
     back_requested = Signal()
     update_requested = Signal(str)  # 文件路径：检查/更新连载后续章节
+    delete_requested = Signal(str)  # 文件路径：删除这本书
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -102,9 +103,17 @@ class BookDetailPage(QWidget):
         self.update_btn.setVisible(False)
         self.update_btn.clicked.connect(self._request_update)
 
+        self.delete_btn = QPushButton("删除本书")
+        self.delete_btn.setObjectName("DangerBtn")
+        self.delete_btn.setMinimumHeight(30)
+        self.delete_btn.setToolTip("从磁盘删除这本书（同时清除阅读进度、书签和分类记录）")
+        self.delete_btn.setVisible(False)
+        self.delete_btn.clicked.connect(self._request_delete)
+
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
         btn_row.addWidget(self.update_btn)
+        btn_row.addWidget(self.delete_btn)
         btn_row.addWidget(self.start_btn, 1)
         lay.addLayout(btn_row)
 
@@ -185,6 +194,9 @@ class BookDetailPage(QWidget):
         else:
             self.start_btn.setText("继续阅读" if has_progress else "开始阅读")
         self.start_btn.setVisible(True)
+        self.delete_btn.setVisible(True)
+        self.delete_btn.setEnabled(True)
+        self.delete_btn.setText("删除本书")
 
         has_source = bool(self.meta.get("book_url"))
         self.update_btn.setVisible(has_source)
@@ -209,6 +221,30 @@ class BookDetailPage(QWidget):
     def _request_update(self):
         if self.path:
             self.update_requested.emit(self.path)
+
+    def _request_delete(self):
+        if self.path:
+            self.delete_requested.emit(self.path)
+
+    def clear_book(self):
+        """书被删除后清空详情内容，避免继续显示已经不存在的书。"""
+        self.book = None
+        self.path = ""
+        self.meta = {}
+        self.is_current = False
+        self._current_idx = 0
+        self.title_label.setText("书籍详情")
+        self.meta_label.setText("这本书已被删除")
+        self.meta_label.setToolTip("")
+        self.intro_caption.setText("内容简介")
+        self.intro_view.setPlainText("")
+        self.toc_search.clear()
+        self.toc_list.clear()
+        self.toc_count.setText("")
+        self.hint.setText("双击章节可直接开始阅读")
+        self.start_btn.setVisible(False)
+        self.update_btn.setVisible(False)
+        self.delete_btn.setVisible(False)
 
     def _filter_toc(self, text, select_idx=None):
         if self.book is None:

@@ -100,6 +100,7 @@ class ShelfPage(QWidget):
     category_renamed = Signal(str, str)   # 旧分类 / 新分类
     category_deleted = Signal(str)        # 被删除的分类
     update_requested = Signal(str)        # 检查/更新连载后续章节（书路径）
+    delete_requested = Signal(str)        # 删除小说（书路径）
     clear_cache = Signal()                # 清空扫描/封面缓存
     RESERVED_CATEGORY_NAMES = {"__all__", "__none__"}
 
@@ -436,14 +437,7 @@ class ShelfPage(QWidget):
         if ok and name:
             self._assign_category(path, name)
 
-    def _show_item_menu(self, pos):
-        item = self.list.itemAt(pos)
-        if item is None:
-            return
-        self.list.setCurrentItem(item)
-        path = item.data(Qt.UserRole)
-        if not path:
-            return
+    def _build_item_menu(self, path):
         menu = QMenu(self)
         assign = menu.addMenu("设置分类")
         assign.addAction("未分类", lambda: self._assign_category(path, ""))
@@ -455,6 +449,19 @@ class ShelfPage(QWidget):
         menu.addSeparator()
         menu.addAction("打开书籍详情", lambda: self.open_book.emit(path))
         menu.addAction("更新后续章节", lambda: self.update_requested.emit(path))
+        menu.addSeparator()
+        menu.addAction("删除小说…", lambda: self.delete_requested.emit(path))
+        return menu
+
+    def _show_item_menu(self, pos):
+        item = self.list.itemAt(pos)
+        if item is None:
+            return
+        self.list.setCurrentItem(item)
+        path = item.data(Qt.UserRole)
+        if not path:
+            return
+        menu = self._build_item_menu(path)
         menu.exec(self.list.viewport().mapToGlobal(pos))
 
     def _manage_categories(self):

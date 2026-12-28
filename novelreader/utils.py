@@ -226,6 +226,32 @@ def load_book_meta(path):
         _central_meta_store(book_fingerprint(path), sidecar)
     return merged
 
+def remove_book_meta(path, fingerprint=None):
+    """删除一本书的元数据：旁挂 sidecar，以及中央内容指纹缓存里的对应项。
+
+    内容指纹要在删文件之前算好传进来；不传则自己按当前文件计算。
+    """
+    sidecar = book_meta_path(path)
+    for p in (sidecar, sidecar + ".tmp"):
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except OSError:
+            pass
+    fp = fingerprint if fingerprint is not None else book_fingerprint(path)
+    if not fp:
+        return
+    try:
+        if fp not in _read_meta_cache():
+            return
+        with _META_CACHE_LOCK:
+            data = dict(_META_CACHE_MEM or {})
+            if data.pop(fp, None) is None:
+                return
+            _write_meta_cache(data)
+    except Exception:
+        pass
+
 def save_book_shelf_category(path, category):
     """单独维护书架分类，避免与站点抓来的“分类/题材”字段混用。"""
     category = (category or "").strip()
