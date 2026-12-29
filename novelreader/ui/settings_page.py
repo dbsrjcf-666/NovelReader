@@ -9,7 +9,7 @@ from PySide6.QtCore import QEvent, QUrl, Qt, Signal
 from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFontComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QMessageBox, QPushButton, QRadioButton, QSizePolicy, QSlider, QSpinBox, QVBoxLayout, QWidget
 from ..config import DEFAULTS, ENCODING_CHOICES, MIN_H, MIN_W
-from ..sources import BOOK_SOURCES, configured_source_homes, enabled_sources, get_source, save_source_config_template, set_source_enabled, set_source_homes, source_short_name
+from ..sources import BOOK_SOURCES, apply_source_config, configured_probe_keyword, configured_source_homes, enabled_sources, get_source, save_source_config_template, set_source_enabled, set_source_homes, set_source_probe_keyword, source_short_name
 from ..threads import SourceDiagThread, SourceProbeAllThread, _orphan_qthread, load_source_health, save_source_health_item, summarize_diag
 from .source_dialogs import SourceHomesDialog
 from .widgets import _ClickLabel
@@ -29,6 +29,7 @@ class SettingsPage(QWidget):
         self._probe = None
         self._probe_all = None
         self._probe_key = ""
+        self._probe_elapsed = {}  # 检测全部书源：key -> 本次试搜耗时（秒）
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(10)
@@ -151,19 +152,37 @@ class SettingsPage(QWidget):
             "逐个试搜一次，结果会记在左侧状态列里：✔ 搜到结果可用；⚠ 仅能连通（没搜到结果，"
             "没验证目录/正文）；✘ 不可用")
         self.test_all_btn.clicked.connect(self.test_all_sources)
-        self.source_home_btn = QPushButton("编辑域名…")
+        self.source_home_btn = QPushButton("编辑书源…")
         self.source_home_btn.setToolTip(
-            "给当前选中的书源增删候选域名、调整主域名/镜像顺序（保存后立即生效）")
+            "给当前选中的书源增删候选域名、调整主域名/镜像顺序，并可改「检测关键词」"
+            "（保存后立即生效）")
         self.source_home_btn.clicked.connect(self.edit_source_homes)
         self.source_cfg_btn = QPushButton("书源配置")
         self.source_cfg_btn.setToolTip(
-            "打开 sources.json：可手动改域名、限速（concurrency / request_interval）等")
+            "打开 sources.json：可手动改域名、限速（concurrency / request_interval）、"
+            "检测关键词（probe_keyword）等；改完点「重新加载配置」不必重启")
         self.source_cfg_btn.clicked.connect(self.open_source_config)
+        self.source_reload_btn = QPushButton("重新加载配置")
+        self.source_reload_btn.setToolTip(
+            "手工改过 sources.json 之后点这里重新读入（启停、域名、限速、检测关键词立即生效，"
+            "不用重启阅读器）")
+        self.source_reload_btn.clicked.connect(self.reload_source_config)
+        self.source_disable_btn = QPushButton("停用不可用的")
+        self.source_disable_btn.setToolTip(
+            "按上次检测结果，一键停用所有「✘ 不可用」的书源（不参与聚合搜索/检测，可随时勾回来）")
+        self.source_disable_btn.clicked.connect(self.disable_unhealthy_sources)
         test_row.addWidget(self.test_btn)
         test_row.addWidget(self.test_all_btn)
         test_row.addWidget(self.source_home_btn)
-        test_row.addWidget(self.source_cfg_btn)
         sg_lay.addLayout(test_row)
+
+        cfg_row = QHBoxLayout()
+        cfg_row.setSpacing(6)
+        cfg_row.addWidget(self.source_cfg_btn)
+        cfg_row.addWidget(self.source_reload_btn)
+        cfg_row.addWidget(self.source_disable_btn)
+        cfg_row.addStretch(1)
+        sg_lay.addLayout(cfg_row)
         self.test_label = QLabel("")
         self.test_label.setObjectName("SourceNote")
         self.test_label.setWordWrap(True)
@@ -377,24 +396,91 @@ class SettingsPage(QWidget):
         self._apply_source_row_compact()
 
     def edit_source_homes(self):
-        """弹窗改当前书源的候选域名（主域名 + 镜像），保存后立即生效。"""
+        """弹窗改当前书源的候选域名（主域名 + 镜像）与检测关键词，保存后立即生效。"""
         key = self.current_source_key()
         src = get_source(key)
         homes = configured_source_homes(key) or [getattr(src, "home", "")]
-        dlg = SourceHomesDialog(source_short_name(src), homes, self)
+        dlg = SourceHomesDialog(source_short_name(src), homes, self,
+                                probe_keyword=configured_probe_keyword(key))
         if dlg.exec() != QDialog.Accepted:
             return
         if not set_source_homes(key, dlg.homes()):
-            QMessageBox.warning(self, "编辑域名",
+            QMessageBox.warning(self, "编辑书源",
                                 "保存书源域名失败，请检查 sources.json 是否可写。")
+            return
+        if not set_source_probe_keyword(key, dlg.probe_keyword()):
+            QMessageBox.warning(self, "编辑书源",
+                                "保存检测关键词失败，请检查 sources.json 是否可写。")
             return
         self._apply_source_row_compact()
         self.refresh_source_health()
         self._source_note.setText(getattr(src, "note", ""))
         self.test_label.setStyleSheet("")
-        self.test_label.setText("%s 的域名已更新，立即生效：%s"
+        self.test_label.setText("%s 已更新（立即生效）：%s · 检测关键词：%s"
                                 % (source_short_name(src),
-                                   "、".join(configured_source_homes(key))))
+                                   "、".join(configured_source_homes(key)),
+                                   getattr(src, "probe_keyword", "") or "-"))
+
+    def _sync_source_enable_checks(self):
+        """把勾选框同步成书源实例上的 enabled（外部改过 sources.json 之后用）。"""
+        for key, check in self._source_enable_checks.items():
+            want = bool(getattr(BOOK_SOURCES.get(key), "enabled", True))
+            if check.isChecked() == want:
+                continue
+            check.blockSignals(True)
+            check.setChecked(want)
+            check.blockSignals(False)
+
+    def reload_source_config(self):
+        """重新读入 sources.json：手工改过配置后不必重启阅读器。"""
+        try:
+            apply_source_config()
+        except Exception as e:
+            self.test_label.setStyleSheet("color:#e5534b;")
+            self.test_label.setText("重新加载书源配置失败：%s" % str(e)[:120])
+            return
+        self._sync_source_enable_checks()
+        self._apply_source_row_compact()
+        self.refresh_source_health()
+        self._source_note.setText(getattr(get_source(self.current_source_key()), "note", ""))
+        self.test_label.setStyleSheet("")
+        self.test_label.setText("书源配置已重新加载（%s）：%d 个启用 / %d 个停用"
+                                % (time.strftime("%H:%M:%S"),
+                                   len(enabled_sources()),
+                                   len(BOOK_SOURCES) - len(enabled_sources())))
+
+    def disable_unhealthy_sources(self):
+        """按上次检测结果一键停用所有不可用的书源（可随时在勾选框里勾回来）。"""
+        data = load_source_health()
+        keys = [key for key in BOOK_SOURCES
+                if getattr(BOOK_SOURCES.get(key), "enabled", True)
+                and isinstance(data.get(key), dict) and data[key].get("ok") is False]
+        if not keys:
+            QMessageBox.information(
+                self, "停用不可用书源",
+                "没有检测为不可用的书源。\n（先在“检测全部书源”里跑一轮，结果才会记录在这里）")
+            return
+        names = "、".join(source_short_name(BOOK_SOURCES[key]) for key in keys)
+        if QMessageBox.question(
+                self, "停用不可用书源",
+                "将停用以下 %d 个上次检测不可用的书源：\n%s\n\n"
+                "停用后它们不参与聚合搜索/批量检测，随时可以在勾选框里重新启用。"
+                % (len(keys), names),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        failed = [key for key in keys if not set_source_enabled(key, False)]
+        self._sync_source_enable_checks()
+        self.refresh_source_health()
+        self._apply_source_row_compact()
+        if failed:
+            self.test_label.setStyleSheet("color:#e5534b;")
+            self.test_label.setText("停用失败（sources.json 写不进去）：%s"
+                                    % "、".join(source_short_name(BOOK_SOURCES[k])
+                                               for k in failed))
+            return
+        self.test_label.setStyleSheet("")
+        self.test_label.setText("已停用 %d 个不可用的书源：%s"
+                                % (len(keys), names))
 
     def test_source(self):
         if self._probe is not None and self._probe.isRunning():
@@ -421,7 +507,9 @@ class SettingsPage(QWidget):
             lines.append("失败时的页面已保存：%s" % dump)
         self.test_label.setText("\n".join(lines) or "没有结果")
         self.test_label.setStyleSheet("" if ok else "color:#e5534b;")
-        save_source_health_item(self._probe_key, ok, summarize_diag(steps, dump))
+        elapsed = getattr(self._probe, "search_elapsed", None)
+        save_source_health_item(self._probe_key, ok, summarize_diag(steps, dump),
+                                elapsed=elapsed)
         self.refresh_source_health()
         self._probe = None
 
@@ -444,6 +532,7 @@ class SettingsPage(QWidget):
         self.test_label.setText("正在检测全部书源（0/%d）…" % len(enabled_sources()))
         thread = SourceProbeAllThread(self)
         thread.progress.connect(self._on_probe_all_progress)
+        thread.timing.connect(self._on_probe_all_timing)
         thread.one.connect(self._on_probe_all_one)
         thread.done.connect(self._on_probe_all_done)
         self._probe_all = thread
@@ -454,8 +543,13 @@ class SettingsPage(QWidget):
         self.test_label.setText("正在检测 %s（%d/%d）…"
                                 % (src.name, done + 1, total))
 
+    def _on_probe_all_timing(self, key, elapsed):
+        """记下这个书源本次试搜花了多久（紧接着的 one 回调会把它写进健康记录）。"""
+        self._probe_elapsed[key] = float(elapsed or 0.0)
+
     def _on_probe_all_one(self, key, ok, message, verified=True):
-        save_source_health_item(key, ok, message, verified=verified)
+        save_source_health_item(key, ok, message, verified=verified,
+                                elapsed=self._probe_elapsed.pop(key, None))
         self.refresh_source_health()
         self._apply_source_row_compact()  # 镜像域名可能已切换，刷新显示地址
 
@@ -495,23 +589,43 @@ class SettingsPage(QWidget):
             verified = item.get("verified", True) is not False
             narrow = bool(getattr(self, "_narrow_form", False))
             if ok and verified:
-                label.setText("✔" if narrow else "✔ 可用")
+                text = "✔" if narrow else "✔ 可用"
                 label.setStyleSheet("color:#2da44e; font-size:11px;")
             elif ok:
-                label.setText("⚠" if narrow else "⚠ 仅连通")
+                text = "⚠" if narrow else "⚠ 仅连通"
                 label.setStyleSheet("color:#d29922; font-size:11px;")
             else:
-                label.setText("✘" if narrow else "✘ 不可用")
+                text = "✘" if narrow else "✘ 不可用"
                 label.setStyleSheet("color:#e5534b; font-size:11px;")
+            elapsed = self._health_elapsed(item)
+            if elapsed and not narrow:
+                text += " %.1fs" % elapsed
+            label.setText(text)
             try:
                 ts = time.strftime("%m-%d %H:%M",
                                    time.localtime(int(item.get("time", 0))))
             except Exception:
                 ts = ""
             tip = "%s 检测：%s" % (ts, item.get("msg", ""))
+            if elapsed:
+                tip += "\n本次试搜耗时 %.2f 秒" % elapsed
+            try:
+                fails = int(item.get("fails", 0) or 0)
+            except Exception:
+                fails = 0
+            if fails > 0 and not ok:
+                tip += "\n连续失败 %d 次" % fails
             if ok and not verified:
                 tip += "\n（仅能连通，没验证到目录/正文，不代表完整可用）"
             label.setToolTip(tip)
+
+    @staticmethod
+    def _health_elapsed(item):
+        """健康记录里的试搜耗时（秒）；没记录过返回 0。"""
+        try:
+            return float(item.get("elapsed", 0) or 0)
+        except Exception:
+            return 0.0
 
     def stop_probe(self):
         """设置页被关闭/程序退出时收尾探测线程，避免销毁运行中的 QThread。"""
@@ -659,11 +773,15 @@ class SettingsPage(QWidget):
         # 书源操作按钮在窄侧栏里换成短文字并允许收缩，避免撑出横向滚动条
         self.test_btn.setText("测当前" if narrow else "测试当前书源")
         self.test_all_btn.setText("测全部" if narrow else "检测全部书源")
-        self.source_home_btn.setText("域名" if narrow else "编辑域名…")
+        self.source_home_btn.setText("书源" if narrow else "编辑书源…")
         self.source_cfg_btn.setText("配置" if narrow else "书源配置")
+        self.source_reload_btn.setText("重载" if narrow else "重新加载配置")
+        self.source_disable_btn.setText("停用" if narrow else "停用不可用的")
         self.about_btn.setText("关于" if narrow else "关于 / 版本")
         for btn in (self.test_btn, self.test_all_btn, self.source_home_btn,
-                    self.source_cfg_btn, self.reset_btn, self.update_btn, self.about_btn):
+                    self.source_cfg_btn, self.source_reload_btn,
+                    self.source_disable_btn, self.reset_btn, self.update_btn,
+                    self.about_btn):
             if narrow:
                 btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
                 btn.setMinimumWidth(52)

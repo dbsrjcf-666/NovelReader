@@ -1481,12 +1481,21 @@ class MainWindow(ShelfMixin, StealthMixin, UpdateMixin, BookUpdateMixin, QWidget
         thread = SourceProbeAllThread(self)
         self._probe_all_thread = thread
         self._probe_all_result = {"ok": 0, "partial": 0, "failed": []}
+        self._probe_all_timing = {}  # key -> 本次试搜耗时（秒），写进健康记录
+        thread.timing.connect(self._on_bg_probe_timing)
         thread.one.connect(self._on_bg_probe_one)
         thread.done.connect(self._on_bg_probe_done)
         thread.start()
 
+    def _on_bg_probe_timing(self, key, elapsed):
+        timing = getattr(self, "_probe_all_timing", None)
+        if timing is not None:
+            timing[key] = float(elapsed or 0.0)
+
     def _on_bg_probe_one(self, key, ok, message, verified=True):
-        save_source_health_item(key, ok, message, verified=verified)
+        timing = getattr(self, "_probe_all_timing", None) or {}
+        save_source_health_item(key, ok, message, verified=verified,
+                                elapsed=timing.pop(key, None))
         result = getattr(self, "_probe_all_result", None)
         if result is None:
             return

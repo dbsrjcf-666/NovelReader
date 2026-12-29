@@ -1,4 +1,4 @@
-"""设置页直接管理书源（启停/编辑域名）、单书源限速配置、搜索限流等待提示。"""
+"""书源配置：设置页直接管理（启停/域名/检测关键词/重新加载/停用不可用）、限速、限流等待提示。"""
 import json
 import os
 
@@ -28,6 +28,11 @@ def source_cfg(nr, clean_settings):
 def _read(path):
     with open(path, encoding="utf-8") as f:
         return json.load(f)
+
+
+def _write(path, data):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
 
 
 # ---------------- 书源域名配置读写 ----------------
@@ -194,6 +199,188 @@ def test_homes_dialog_rejects_bad_and_duplicate_domains(nr, app, monkeypatch):
     finally:
         dlg.close()
         pump(app, 20)
+
+
+# ---------------- 每个书源的“检测关键词” ----------------
+
+def test_probe_keyword_config_overrides_and_falls_back(nr, source_cfg):
+    """sources.json 里写 probe_keyword 就覆盖；删掉字段重新加载要还原成书源自带的。"""
+    assert nr.configured_probe_keyword("zxcs") == "诡秘之主"  # 知轩藏书自带
+
+    data = _read(source_cfg)
+    data["zxcs"]["probe_keyword"] = "  凡人修仙传  "
+    _write(source_cfg, data)
+    cfg = nr.load_source_config()
+    assert cfg["zxcs"]["probe_keyword"] == "凡人修仙传"
+    nr.apply_source_config(cfg)
+    assert nr.BOOK_SOURCES["zxcs"].probe_keyword == "凡人修仙传"
+    assert nr.configured_probe_keyword("zxcs") == "凡人修仙传"
+
+    data["zxcs"].pop("probe_keyword")
+    _write(source_cfg, data)
+    nr.apply_source_config()
+    assert nr.BOOK_SOURCES["zxcs"].probe_keyword == "诡秘之主"
+    assert nr.configured_probe_keyword("zxcs") == "诡秘之主"
+
+
+def test_set_source_probe_keyword_applies_and_clears(nr, source_cfg):
+    assert nr.set_source_probe_keyword("ttnovels", "庆余年") is True
+    assert nr.BOOK_SOURCES["ttnovels"].probe_keyword == "庆余年"
+    assert _read(source_cfg)["ttnovels"]["probe_keyword"] == "庆余年"
+
+    assert nr.set_source_probe_keyword("ttnovels", "  ") is True  # 留空 = 恢复默认
+    assert nr.BOOK_SOURCES["ttnovels"].probe_keyword == "斗破苍穹"
+    assert "probe_keyword" not in _read(source_cfg)["ttnovels"]
+
+
+def test_dialog_exposes_probe_keyword(nr, app):
+    dlg = nr.SourceHomesDialog("测试源", ["https://a.example"], None,
+                               probe_keyword="凡人修仙传")
+    try:
+        assert dlg.probe_keyword() == "凡人修仙传"
+        dlg.keyword_edit.setText("  庆余年  ")
+        assert dlg.probe_keyword() == "庆余年"
+    finally:
+        dlg.close()
+        pump(app, 20)
+
+
+def test_edit_source_dialog_saves_probe_keyword(nr, app, source_cfg, monkeypatch):
+    def _fake_exec(self):
+        self._set_homes(["https://new.example"])
+        self.keyword_edit.setText(" 凡人修仙传 ")
+        return nr.QDialog.Accepted
+
+    monkeypatch.setattr(nr.SourceHomesDialog, "exec", _fake_exec)
+    page = nr.SettingsPage()
+    try:
+        page._source_radios["zxcs"].setChecked(True)
+        page.edit_source_homes()
+        assert nr.BOOK_SOURCES["zxcs"].probe_keyword == "凡人修仙传"
+        assert _read(source_cfg)["zxcs"]["probe_keyword"] == "凡人修仙传"
+        assert "凡人修仙传" in page.test_label.text()
+    finally:
+        page.deleteLater()
+        pump(app, 30)
+
+
+def test_probe_thread_uses_custom_keyword_and_emits_timing(nr, clean_settings):
+    from novelreader.models import BookHit, SearchPage
+
+    seen = []
+
+    class Src:
+        key = "probe_custom"
+        name = "自定义词源"
+        enabled = True
+        probe_keyword = "凡人修仙传"
+
+        def search(self, keyword, page=1):
+            seen.append(keyword)
+            return SearchPage([BookHit("书", "https://c.test/1")], 1, 1)
+
+    saved = dict(nr.BOOK_SOURCES)
+    nr.BOOK_SOURCES.clear()
+    nr.BOOK_SOURCES.update({"probe_custom": Src()})
+    try:
+        thread = nr.SourceProbeAllThread()
+        timing = []
+        ones = []
+        thread.timing.connect(lambda key, elapsed: timing.append((key, elapsed)))
+        thread.one.connect(lambda *a: ones.append(a))
+        thread.run()
+    finally:
+        nr.BOOK_SOURCES.clear()
+        nr.BOOK_SOURCES.update(saved)
+    assert seen == ["凡人修仙传"]
+    assert timing and timing[0][0] == "probe_custom" and timing[0][1] >= 0.0
+    assert ones and ones[0][1] is True
+
+
+# ---------------- 重新加载配置 / 停用不可用 / 健康记录增强 ----------------
+
+def test_reload_applies_manual_json_edits(nr, app, source_cfg):
+    data = _read(source_cfg)
+    data["zxcs"]["homes"] = ["https://manual.example", "https://backup.example"]
+    data["zxcs"]["probe_keyword"] = "凡人修仙传"
+    data["ttnovels"]["enabled"] = False
+    _write(source_cfg, data)
+
+    page = nr.SettingsPage()
+    try:
+        assert nr.BOOK_SOURCES["zxcs"].home == "https://zxcs.zip"  # 启动时读的旧值
+        assert page._source_enable_checks["ttnovels"].isChecked() is True
+
+        page.source_reload_btn.click()
+
+        assert nr.BOOK_SOURCES["zxcs"].home == "https://manual.example"
+        assert list(nr.BOOK_SOURCES["zxcs"].mirror_homes) == ["https://backup.example"]
+        assert nr.BOOK_SOURCES["zxcs"].probe_keyword == "凡人修仙传"
+        assert nr.BOOK_SOURCES["ttnovels"].enabled is False
+        assert page._source_enable_checks["ttnovels"].isChecked() is False
+        assert "manual.example" in page._source_url_labels["zxcs"].toolTip()
+        assert "已重新加载" in page.test_label.text()
+    finally:
+        page.deleteLater()
+        pump(app, 30)
+
+
+def test_disable_unhealthy_sources_button(nr, app, source_cfg, monkeypatch):
+    nr.save_source_health_item("zxcs", False, "失败：超时")
+    nr.save_source_health_item("bqg9", True, "正常，返回 5 条结果", elapsed=1.1)
+    monkeypatch.setattr(nr.QMessageBox, "question", lambda *a, **k: nr.QMessageBox.Yes)
+    infos = []
+    monkeypatch.setattr(nr.QMessageBox, "information", lambda *a, **k: infos.append(a))
+    page = nr.SettingsPage()
+    try:
+        page.source_disable_btn.click()
+        assert nr.BOOK_SOURCES["zxcs"].enabled is False
+        assert nr.BOOK_SOURCES["bqg9"].enabled is True  # 可用的不动
+        assert page._source_enable_checks["zxcs"].isChecked() is False
+        assert "已停用 1 个" in page.test_label.text()
+        assert not infos
+
+        page.disable_unhealthy_sources()  # 再点一次：没得停了
+        assert infos
+    finally:
+        page.deleteLater()
+        pump(app, 30)
+
+
+def test_health_records_elapsed_and_consecutive_failures(nr, clean_settings):
+    nr.save_source_health_item("bqg9", False, "失败：超时")
+    assert nr.load_source_health()["bqg9"]["fails"] == 1
+    nr.save_source_health_item("bqg9", False, "失败：限流")
+    assert nr.load_source_health()["bqg9"]["fails"] == 2
+
+    nr.save_source_health_item("bqg9", True, "正常，返回 3 条结果", elapsed=1.2345)
+    item = nr.load_source_health()["bqg9"]
+    assert item["fails"] == 0
+    assert item["elapsed"] == 1.23
+
+
+def test_settings_page_shows_elapsed_and_failures(nr, app, clean_settings):
+    nr.save_source_health_item("bqg9", False, "失败：超时")
+    nr.save_source_health_item("bqg9", False, "失败：超时")
+    nr.save_source_health_item("zxcs", True, "正常，返回 3 条结果", elapsed=1.234)
+    page = nr.SettingsPage()
+    try:
+        bad = page._source_health_labels["bqg9"]
+        assert "✘" in bad.text()
+        assert "连续失败 2 次" in bad.toolTip()
+
+        good = page._source_health_labels["zxcs"]
+        assert "1.2s" in good.text()
+        assert "耗时" in good.toolTip()
+
+        # 页面收到探测线程的计时信号后，接着的 one 回调要把耗时写进健康记录
+        page._on_probe_all_timing("ttnovels", 0.876)
+        page._on_probe_all_one("ttnovels", True, "正常，返回 2 条结果", True)
+        assert nr.load_source_health()["ttnovels"]["elapsed"] == 0.88
+        assert "0.9s" in page._source_health_labels["ttnovels"].text()
+    finally:
+        page.deleteLater()
+        pump(app, 30)
 
 
 # ---------------- 搜索限流等待提示 ----------------

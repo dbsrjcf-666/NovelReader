@@ -1,4 +1,4 @@
-"""书源域名编辑对话框：增删候选域名、调整主域名/镜像顺序。"""
+"""书源编辑对话框：候选域名（主域名 / 镜像）与“检测关键词”。"""
 
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QHBoxLayout, QLabel,
                                QLineEdit, QListWidget, QMessageBox, QPushButton,
@@ -7,13 +7,13 @@ from ..sources import _clean_home_url, _dedupe_homes, _same_base
 
 
 class SourceHomesDialog(QDialog):
-    """编辑一个书源的候选域名：第一项是主域名，其余是镜像备选。"""
+    """编辑一个书源：候选域名（第一项主域名、其余镜像）+ 检测关键词。"""
 
-    def __init__(self, source_name, homes, parent=None):
+    def __init__(self, source_name, homes, parent=None, probe_keyword=""):
         super().__init__(parent)
-        self.setWindowTitle("编辑域名 - %s" % (source_name or "书源"))
+        self.setWindowTitle("编辑书源 - %s" % (source_name or "书源"))
         self.setObjectName("SourceHomesDialog")
-        self.setMinimumSize(460, 380)
+        self.setMinimumSize(460, 400)
 
         lay = QVBoxLayout(self)
         lay.setSpacing(8)
@@ -23,6 +23,17 @@ class SourceHomesDialog(QDialog):
         tip.setWordWrap(True)
         tip.setObjectName("DetailMeta")
         lay.addWidget(tip)
+
+        keyword_row = QHBoxLayout()
+        keyword_row.setSpacing(6)
+        keyword_label = QLabel("检测关键词", self)
+        self.keyword_edit = QLineEdit(str(probe_keyword or ""), self)
+        self.keyword_edit.setPlaceholderText("留空用书源自带的默认关键词（一般 斗破苍穹）")
+        self.keyword_edit.setToolTip(
+            "「检测全部书源 / 诊断当前书源」时用这个书名试搜；站点上没有 斗破苍穹 时可以换成站点里有的书")
+        keyword_row.addWidget(keyword_label)
+        keyword_row.addWidget(self.keyword_edit, 1)
+        lay.addLayout(keyword_row)
 
         self.list = QListWidget(self)
         self.list.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -132,6 +143,9 @@ class SourceHomesDialog(QDialog):
 
     def homes(self):
         return [self.list.item(i).text() for i in range(self.list.count())]
+
+    def probe_keyword(self):
+        return self.keyword_edit.text().strip()
 
     def _on_accept(self):
         if not self.homes():

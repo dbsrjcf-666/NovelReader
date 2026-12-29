@@ -38,6 +38,19 @@ BOOK_SOURCES = {s.key: s for s in
 def get_source(key):
     return BOOK_SOURCES.get(key) or BOOK_SOURCES["bqg9"]
 
+def _capture_source_baseline():
+    """记下各书源自带的限速与检测关键词：sources.json 里删掉这些字段时要能还原。"""
+    out = {}
+    for key, src in BOOK_SOURCES.items():
+        out[key] = {
+            "concurrency": int(getattr(src, "concurrency", 4) or 4),
+            "request_interval": getattr(src, "request_interval", None),
+            "probe_keyword": str(getattr(src, "probe_keyword", "") or ""),
+        }
+    return out
+
+_SOURCE_BASELINE = _capture_source_baseline()
+
 SOURCE_CONFIG_FILE = "sources.json"
 
 DEFAULT_SOURCE_CONFIG = {
@@ -45,10 +58,11 @@ DEFAULT_SOURCE_CONFIG = {
              "（主域名连不上会自动切换并记住可用的那个）；bqg9 的 mobile 为"
              "移动版域名；banshanren 的 homes 首项是“回家的路”，其余为阅读站候选；"
              "enabled 设为 false 可停用该书源（不参与聚合搜索/检测）。"
-             "可选限速字段：concurrency（同时抓取的章节数，1~8）、"
-             "request_interval（同一域名两次请求的间隔下限，秒，0~10）。"
+             "可选字段：concurrency（同时抓取的章节数，1~8）、"
+             "request_interval（同一域名两次请求的间隔下限，秒，0~10）、"
+             "probe_keyword（“检测/诊断该书源”时用来试搜的书名，默认 斗破苍穹）。"
              "大部分设置也能在 设置 → 书源 里直接改（改完立即生效）；"
-             "改本文件后重启阅读器生效。",
+             "改本文件后点「重新加载配置」（或重启阅读器）生效。",
     "bqg9": {"name": "笔趣阁（内置）", "enabled": True,
              "homes": ["https://www.bqg9.xyz"], "mobile": "https://m.bqg9.xyz"},
     "banshanren": {"name": "搬山人小说网（内置）", "enabled": True,
@@ -174,6 +188,7 @@ def load_source_config(write_template=True):
             if isinstance(item.get("mobile"), str) and _clean_home_url(item["mobile"]):
                 merged["mobile"] = item["mobile"].strip()
             _merge_rate_limits(merged, item)
+            _merge_probe_keyword(merged, item)
     elif write_template:
         save_source_config_template(DEFAULT_SOURCE_CONFIG)
     return data
@@ -230,6 +245,37 @@ def configured_source_homes(key):
     if not isinstance(item, dict):
         return []
     return _dedupe_homes(item.get("homes"))
+
+
+def configured_probe_keyword(key):
+    """sources.json 里该书源的检测关键词；没配就是书源自带的默认值。"""
+    cfg = load_source_config(write_template=False)
+    item = cfg.get(key)
+    if isinstance(item, dict):
+        word = str(item.get("probe_keyword", "") or "").strip()
+        if word:
+            return word
+    base = _SOURCE_BASELINE.get(key) or {}
+    return base.get("probe_keyword") or "斗破苍穹"
+
+
+def set_source_probe_keyword(key, keyword):
+    """改写书源的检测关键词（留空 = 恢复书源自带的默认关键词），立即生效。"""
+    if key not in BOOK_SOURCES:
+        return False
+    data = _read_user_source_config()
+    item = data.get(key)
+    if not isinstance(item, dict):
+        item = data[key] = {}
+    word = str(keyword or "").strip()
+    if word:
+        item["probe_keyword"] = word
+    else:
+        item.pop("probe_keyword", None)
+    if not _write_user_source_config(data):
+        return False
+    apply_source_config()
+    return True
 
 
 def set_source_homes(key, homes):
@@ -337,7 +383,11 @@ def apply_source_config(cfg=None):
         name = item.get("name")
         if isinstance(name, str) and name.strip():
             src.name = name.strip()
+        _reset_source_runtime(key, src)
         _apply_rate_limits(src, item)
+        word = item.get("probe_keyword")
+        if isinstance(word, str) and word.strip():
+            src.probe_keyword = word.strip()[:60]
         homes = _dedupe_homes(item.get("homes"))
         if not homes:
             continue
@@ -375,12 +425,34 @@ def _merge_rate_limits(merged, item):
         merged["request_interval"] = max(0.0, min(10.0, float(interval)))
 
 
+def _merge_probe_keyword(merged, item):
+    """把 sources.json 里可选的检测关键词（probe_keyword）并进配置。"""
+    word = item.get("probe_keyword")
+    if isinstance(word, str) and word.strip():
+        merged["probe_keyword"] = word.strip()[:60]
+
+
 def _apply_rate_limits(src, item):
     """把限速字段写到书源实例上：concurrency 为并发章节数，request_interval 为请求间隔下限。"""
     if "concurrency" in item:
         src.concurrency = int(item["concurrency"])
     if "request_interval" in item:
         src.request_interval = float(item["request_interval"]) or None
+
+
+def _reset_source_runtime(key, src):
+    """先把书源实例还原成自带的限速 / 检测关键词，再按配置覆盖。
+
+    否则用户从 sources.json 里删掉 concurrency 之类字段后「重新加载配置」不会生效
+    （实例上还留着上一次覆盖的值）。
+    """
+    base = _SOURCE_BASELINE.get(key)
+    if not base:
+        return
+    src.concurrency = base["concurrency"]
+    src.request_interval = base["request_interval"]
+    if base.get("probe_keyword"):
+        src.probe_keyword = base["probe_keyword"]
 
 
 def _postprocess_toc(src, result):

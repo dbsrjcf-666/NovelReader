@@ -233,6 +233,7 @@ class SourceDiagThread(QThread):
         super().__init__(parent)
         self.source = source
         self._cancel = False
+        self.search_elapsed = None  # 诊断里“搜索”这一步的耗时（秒），写健康记录用
 
     def cancel(self):
         self._cancel = True
@@ -278,7 +279,9 @@ class SourceDiagThread(QThread):
 
         hit = None
         try:
+            start = time.time()
             page = src.search(keyword, 1)
+            self.search_elapsed = time.time() - start
             if self._cancel:
                 return False
             hits = list(getattr(page, "hits", []) or [])
@@ -441,7 +444,7 @@ _source_health_lock = threading.Lock()
 
 
 def load_source_health():
-    """读取各书源上次检测结果：{key: {ok, verified, msg, time}}。"""
+    """读取各书源上次检测结果：{key: {ok, verified, msg, time, elapsed, fails}}。"""
     try:
         raw = json.loads(SETTINGS.value("source_health", "{}"))
         return raw if isinstance(raw, dict) else {}
@@ -449,7 +452,7 @@ def load_source_health():
         return {}
 
 
-def save_source_health_item(key, ok, message, verified=True):
+def save_source_health_item(key, ok, message, verified=True, elapsed=None):
     """写入一个书源的检测结果。
 
     自动巡检 / 手动诊断 / 设置页检测可能同时进行：读-改-写必须串行（否则后写的
@@ -457,12 +460,26 @@ def save_source_health_item(key, ok, message, verified=True):
     os.replace 的原子写）。
     verified=False 表示“能连上但没验证到内容”（例如搜索返回 0 条），界面显示为
     黄色警示而不是可用。
+    elapsed 是本次试搜耗时（秒，可选）；fails 是连续失败次数（成功即清零），
+    界面用它区分“偶尔失败一次”和“连续坏了好几次”。
     """
     with _source_health_lock:
         data = load_source_health()
-        data[key] = {"ok": bool(ok), "verified": bool(verified),
-                     "msg": str(message or "")[:160],
-                     "time": int(time.time())}
+        prev = data.get(key) if isinstance(data.get(key), dict) else {}
+        try:
+            fails = int(prev.get("fails", 0) or 0)
+        except Exception:
+            fails = 0
+        item = {"ok": bool(ok), "verified": bool(verified),
+                "msg": str(message or "")[:160],
+                "time": int(time.time()),
+                "fails": 0 if ok else fails + 1}
+        if elapsed is not None:
+            try:
+                item["elapsed"] = round(float(elapsed), 2)
+            except Exception:
+                pass
+        data[key] = item
         try:
             SETTINGS.setValue("source_health", json.dumps(data, ensure_ascii=False))
         except Exception:
@@ -479,6 +496,7 @@ class SourceProbeAllThread(QThread):
     """
 
     progress = Signal(str, int, int)
+    timing = Signal(str, float)  # key / 本次试搜耗时（秒），先于 one 发出
     one = Signal(str, bool, str, bool)  # key / 可用 / 说明 / 是否验证到内容
     done = Signal()
 
@@ -499,6 +517,7 @@ class SourceProbeAllThread(QThread):
             self.progress.emit(key, i, total)
             src = get_source(key)
             ok, verified, msg = False, False, ""
+            start = time.time()
             try:
                 page = src.search(getattr(src, "probe_keyword", "斗破苍穹"), 1)
                 if page.hits:
@@ -510,6 +529,7 @@ class SourceProbeAllThread(QThread):
                 ok, msg = False, "失败：%s" % str(e)[:140]
             if self._cancel:
                 return
+            self.timing.emit(key, time.time() - start)
             self.one.emit(key, ok, msg, verified)
         if not self._cancel:
             self.done.emit()
