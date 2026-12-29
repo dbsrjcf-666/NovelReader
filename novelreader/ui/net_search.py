@@ -81,6 +81,8 @@ class OnlineSearchDialog(QDialog):
         self.enrich_threads = []
         self._enrich_seq = 0
         self._search_started = 0.0
+        self._search_wait_msg = ""  # 限流等待提示（“站点限流，约 8 秒后重试…”）
+        self._agg_wait = {}  # key -> 聚合搜索时该源正在等待的提示
         self.download_queue = []
         self.active_job = None
         self.failed_jobs = []
@@ -396,6 +398,7 @@ class OnlineSearchDialog(QDialog):
     def _cancel_aggregate(self):
         t = self.search_all_thread
         self.search_all_thread = None
+        self._agg_wait = {}
         if t is None:
             return
         try:
@@ -831,20 +834,37 @@ class OnlineSearchDialog(QDialog):
 
         if self._is_aggregate():
             self._agg_results = {}
+            self._agg_wait = {}
             self.total_pages = 1
             self.page = 1
             self._render_agg_status()
             thread = SearchAllThread(keyword, enabled_sources(), self)
             thread.one.connect(self._on_agg_one)
             thread.done.connect(self._on_agg_done)
+            thread.waiting.connect(self._on_agg_wait)
             self.search_all_thread = thread
             thread.start()
             return
 
+        self._search_wait_msg = ""
         self.status_label.setText("正在搜索…")
         self.search_thread = SearchThread(self.current_source(), keyword, self.page, self)
         self.search_thread.done.connect(self.on_search_done)
+        self.search_thread.waiting.connect(self._on_search_wait)
         self.search_thread.start()
+
+    def _on_search_wait(self, message):
+        """站点限流/退避时的等待提示：一直显示到搜索结束。"""
+        if self.search_thread is None:
+            return
+        self._search_wait_msg = str(message or "")
+        self.status_label.setText("正在搜索：%s" % self._search_wait_msg)
+
+    def _on_agg_wait(self, key, message):
+        if self.search_all_thread is None:
+            return
+        self._agg_wait[key] = str(message or "")
+        self._render_agg_status(int(time.time() - self._search_started))
 
     def _tick_search(self):
         if not self._search_running():
@@ -853,12 +873,16 @@ class OnlineSearchDialog(QDialog):
         secs = int(time.time() - self._search_started)
         if self._is_aggregate():
             self._render_agg_status(secs)
+        elif self._search_wait_msg:
+            self.status_label.setText("正在搜索：%s（已 %d 秒）"
+                                      % (self._search_wait_msg, secs))
         else:
             self.status_label.setText("正在搜索…（已 %d 秒，站点较慢时需等待）" % secs)
 
     def on_search_done(self, ok, result, message):
         self.search_timer.stop()
         self.search_thread = None
+        self._search_wait_msg = ""
         self.search_btn.setEnabled(True)
         self.search_btn.setText("搜索")
         if ok and result is not None:
@@ -883,6 +907,7 @@ class OnlineSearchDialog(QDialog):
     def _on_agg_one(self, key, ok, page, message, elapsed):
         if self.search_all_thread is None:
             return
+        self._agg_wait.pop(key, None)
         self._agg_results[key] = (bool(ok), page if ok else None,
                                   message or "", float(elapsed or 0.0))
         self._rebuild_aggregate_hits()
@@ -894,6 +919,7 @@ class OnlineSearchDialog(QDialog):
             return
         self.search_timer.stop()
         self.search_all_thread = None
+        self._agg_wait = {}
         self.search_btn.setEnabled(True)
         self.search_btn.setText("搜索")
         self._rebuild_aggregate_hits()
@@ -950,6 +976,12 @@ class OnlineSearchDialog(QDialog):
                 len(self._agg_results), total, len(self.hits), len(oks), len(fails))
             if secs:
                 head += " · %d 秒" % secs
+            waiting = [(k, m) for k, m in self._agg_wait.items()
+                       if k not in self._agg_results]
+            if waiting:
+                head += " · 等待：%s" % "、".join(
+                    "%s（限流）" % source_short_name(get_source(k))
+                    for k, _m in waiting)
         else:
             head = "聚合结果 %d 本 · ✔%d ✘%d" % (len(self.hits), len(oks), len(fails))
         self.status_label.setText(head)
@@ -966,6 +998,10 @@ class OnlineSearchDialog(QDialog):
                   and item.get("verified") is False):
                 line += "；上次仅检测到连通"
             lines.append(line)
+        for key, msg in self._agg_wait.items():
+            if key in self._agg_results:
+                continue
+            lines.append("%s：%s" % (source_short_name(get_source(key)), msg))
         self.status_label.setToolTip("\n".join(lines))
 
     def _start_enrich(self):

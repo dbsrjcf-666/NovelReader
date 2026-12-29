@@ -22,7 +22,7 @@ from ..htmlutil import (clean_text, fragment_to_text, meta_content, slice_elemen
                         strip_tags)
 from ..logs import log_note
 from ..models import BookHit, BookMeta, BookSource, ChapterRef, SearchPage
-from ..net import RateLimitError, SourceError, http_get
+from ..net import RateLimitError, SourceError, http_get, notify_wait
 
 # ---- 以下代码从原单文件 online_reader.pyw 按功能拆分而来 ----
 class AliceswSource(BookSource):
@@ -133,7 +133,10 @@ class AliceswSource(BookSource):
             except RateLimitError as e:
                 wait = float(getattr(e, "retry_after", 0.0) or 0.0)
                 if attempt == 0 and wait <= self.SEARCH_WAIT:
-                    time.sleep(max(1.0, wait) + 0.5)
+                    pause = max(1.0, wait) + 0.5
+                    notify_wait("站点限流（HTTP 429），约 %d 秒后重试…"
+                                % max(1, int(pause + 0.999)))
+                    time.sleep(pause)
                     continue
                 raise
         raise SourceError("爱丽丝搜索失败：站点限流，请稍后再试")

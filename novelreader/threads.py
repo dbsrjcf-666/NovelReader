@@ -61,6 +61,7 @@ class SearchThread(QThread):
     """在后台执行一次网络搜索，避免搜索时整窗卡住。"""
 
     done = Signal(bool, object, str)
+    waiting = Signal(str)  # 限流/退避等待时的提示（“站点限流，约 8 秒后重试…”）
 
     def __init__(self, source, keyword, page=1, parent=None):
         super().__init__(parent)
@@ -69,11 +70,14 @@ class SearchThread(QThread):
         self.page = page
 
     def run(self):
+        prev = net.set_wait_callback(self.waiting.emit)
         try:
             result = self.source.search(self.keyword, self.page)
             self.done.emit(True, result, "")
         except Exception as e:
             self.done.emit(False, None, str(e))
+        finally:
+            net.set_wait_callback(prev)
 
 AGGREGATE_SEARCH_TIMEOUT = 25  # 聚合搜索：等最慢书源的上限（秒），超时按失败处理
 
@@ -84,6 +88,7 @@ class SearchAllThread(QThread):
 
     one = Signal(str, bool, object, str, float)  # key / 成功 / SearchPage / 错误 / 耗时
     done = Signal()
+    waiting = Signal(str, str)  # key / 限流等待提示
 
     def __init__(self, keyword, sources=None, parent=None):
         super().__init__(parent)
@@ -96,11 +101,15 @@ class SearchAllThread(QThread):
 
     def _run_one(self, src):
         start = time.time()
+        prev = net.set_wait_callback(
+            lambda msg, k=src.key: self.waiting.emit(k, msg))
         try:
             page = src.search(self.keyword, 1)
             return src.key, True, page, "", time.time() - start
         except Exception as e:
             return src.key, False, None, str(e), time.time() - start
+        finally:
+            net.set_wait_callback(prev)
 
     def run(self):
         if not self.sources:

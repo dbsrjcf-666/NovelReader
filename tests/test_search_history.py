@@ -69,6 +69,7 @@ def test_do_search_remembers_keyword_once_per_first_page(nr, app, clean_settings
     class _FakeThread:
         def __init__(self, *a, **k):
             self.done = _Signal()
+            self.waiting = _Signal()
 
         def start(self):
             pass

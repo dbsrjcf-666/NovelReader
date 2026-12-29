@@ -43,6 +43,29 @@ _host_pause_status = {}  # 被限流的域名 → 触发冷却的状态码（429
 
 _capture_local = threading.local()  # 书源诊断：记录本线程最近抓到的页面
 
+_wait_callback_local = threading.local()  # 限流/退避等待时的提示回调（按线程）
+
+
+def set_wait_callback(callback):
+    """设置当前线程的“等待提示”回调，返回之前的回调（便于 finally 还原）。
+
+    回调收到一句中文说明（例如“站点限流，约 8 秒后重试…”），由搜索线程转成界面提示。
+    """
+    prev = getattr(_wait_callback_local, "callback", None)
+    _wait_callback_local.callback = callback
+    return prev
+
+
+def notify_wait(message):
+    """调用当前线程的等待提示回调；没设置时什么都不做。"""
+    cb = getattr(_wait_callback_local, "callback", None)
+    if cb is None:
+        return
+    try:
+        cb(str(message))
+    except Exception:
+        pass
+
 _response_cache = {}
 
 _response_cache_lock = threading.Lock()
@@ -507,8 +530,10 @@ def http_get(url, source=None, encoding=None, use_cache=True, ttl=CACHE_TTL,
             _note_host_result(host, False)
             # Retry-After 很长（例如 300 秒）时自己等没意义：直接抛给上层换镜像/暂停
             if attempt < total_tries - 1 and e.retry_after <= RATE_LIMIT_AUTO_WAIT:
-                time.sleep(min(RATE_LIMIT_AUTO_WAIT,
-                               max(e.retry_after, 1.0 + attempt * 1.5)))
+                wait = min(RATE_LIMIT_AUTO_WAIT,
+                           max(e.retry_after, 1.0 + attempt * 1.5))
+                notify_wait("站点限流（HTTP 429），约 %d 秒后重试…" % _ceil_secs(wait))
+                time.sleep(wait)
                 attempt += 1
                 continue
             raise
@@ -524,6 +549,8 @@ def http_get(url, source=None, encoding=None, use_cache=True, ttl=CACHE_TTL,
                 # 500/502/503/504：上游抖动/网关错误，退避后重试（带 Retry-After 就按它等）
                 _note_host_result(host, False)
                 wait = e.retry_after if e.retry_after > 0 else min(12.0, 1.5 * (2 ** attempt))
+                notify_wait("站点返回 HTTP %d，约 %d 秒后重试…"
+                            % (e.status, _ceil_secs(wait)))
                 time.sleep(wait)
                 attempt += 1
                 continue
@@ -540,7 +567,9 @@ def http_get(url, source=None, encoding=None, use_cache=True, ttl=CACHE_TTL,
                 flip_host_family(host)
                 continue
             if attempt < total_tries - 1:
-                time.sleep(1.0 + attempt * 0.8)
+                wait = 1.0 + attempt * 0.8
+                notify_wait("请求失败，约 %d 秒后重试…" % _ceil_secs(wait))
+                time.sleep(wait)
                 attempt += 1
                 continue
             attempt += 1
@@ -552,6 +581,14 @@ def _looks_connection_error(err):
     text = str(err).lower()
     return any(k in text for k in ("connection", "reset", "aborted", "refused",
                                    "remote end closed", "eof", "10054", "10061"))
+
+
+def _ceil_secs(seconds):
+    """等待秒数向上取整（0.4 秒也显示成“约 1 秒”，免得提示 0 秒）。"""
+    try:
+        return max(1, int(float(seconds) + 0.999))
+    except Exception:
+        return 1
 
 def http_get_json(url, source=None):
     text = http_get(url, source=source, use_cache=False)

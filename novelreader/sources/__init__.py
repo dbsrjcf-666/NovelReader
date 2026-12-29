@@ -16,11 +16,14 @@ from .banshanren import BanshanrenSource
 from .baoshubook import BaoshubookSource
 from .bqg9 import Bqg9Source
 from .qishuxia import QishuxiaSource
+from .roushuwu import RoushuwuSource
 from .sjshuku import SjshukuSource
 from .tkshuw import TkshuwSource
 from .ttnovels import TtnovelsSource
 from .txt80 import Txt80Source
+from .xyuzhaiwu import XyuzhaiwuSource
 from .yunxuange import YunxuangeSource
+from .yunyunxs import YunyunxsSource
 from .zxcs import ZxcsSource
 from .toccheck import apply_toc_check, summarize_report
 
@@ -29,7 +32,8 @@ BOOK_SOURCES = {s.key: s for s in
                 (Bqg9Source(), BanshanrenSource(), TkshuwSource(), ZxcsSource(),
                  Txt80Source(), YunxuangeSource(), QishuxiaSource(),
                  BaoshubookSource(), SjshukuSource(), TtnovelsSource(),
-                 AliceswSource())}
+                 AliceswSource(), RoushuwuSource(), YunyunxsSource(),
+                 XyuzhaiwuSource())}
 
 def get_source(key):
     return BOOK_SOURCES.get(key) or BOOK_SOURCES["bqg9"]
@@ -41,7 +45,10 @@ DEFAULT_SOURCE_CONFIG = {
              "（主域名连不上会自动切换并记住可用的那个）；bqg9 的 mobile 为"
              "移动版域名；banshanren 的 homes 首项是“回家的路”，其余为阅读站候选；"
              "enabled 设为 false 可停用该书源（不参与聚合搜索/检测）。"
-             "改完保存后重启阅读器生效。",
+             "可选限速字段：concurrency（同时抓取的章节数，1~8）、"
+             "request_interval（同一域名两次请求的间隔下限，秒，0~10）。"
+             "大部分设置也能在 设置 → 书源 里直接改（改完立即生效）；"
+             "改本文件后重启阅读器生效。",
     "bqg9": {"name": "笔趣阁（内置）", "enabled": True,
              "homes": ["https://www.bqg9.xyz"], "mobile": "https://m.bqg9.xyz"},
     "banshanren": {"name": "搬山人小说网（内置）", "enabled": True,
@@ -69,6 +76,13 @@ DEFAULT_SOURCE_CONFIG = {
                  "homes": ["https://www.ttnovels.com", "https://ttnovels.com"]},
     "alicesw": {"name": "爱丽丝小说网（内置）", "enabled": True,
                 "homes": ["https://www.alicesw.cc", "https://www.ailisi.org"]},
+    "roushuwu": {"name": "肉书屋（内置）", "enabled": True,
+                 "homes": ["https://m.roushuwu.com", "https://m.rouwenwu14.com"]},
+    "yunyunxs": {"name": "云云小说网（内置）", "enabled": True,
+                 "homes": ["http://www.yunyunxs.com"]},
+    "xyuzhaiwu": {"name": "新御宅屋（内置）", "enabled": True,
+                  "homes": ["https://mm.xyuzhaiwu.xyz", "https://m.xyuzhaiwu.xyz",
+                            "https://m.xyuzhaiwu3.com", "https://m.yushuwu.club"]},
 }
 
 def source_short_name(src):
@@ -159,9 +173,88 @@ def load_source_config(write_template=True):
                     merged["homes"] = homes
             if isinstance(item.get("mobile"), str) and _clean_home_url(item["mobile"]):
                 merged["mobile"] = item["mobile"].strip()
+            _merge_rate_limits(merged, item)
     elif write_template:
         save_source_config_template(DEFAULT_SOURCE_CONFIG)
     return data
+
+
+def _read_user_source_config():
+    """读用户 sources.json 原文；不存在或损坏时给一份内置模板副本。"""
+    path = source_config_path()
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+            log_note("sources.json 顶层不是对象，改用内置配置")
+        except Exception as e:
+            log_note("sources.json 解析失败，改用内置配置：%s" % e)
+    return json.loads(json.dumps(DEFAULT_SOURCE_CONFIG))
+
+
+def _write_user_source_config(data):
+    path = source_config_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return True
+    except OSError as e:
+        log_note("写入 sources.json 失败：%s" % e)
+        return False
+
+
+def set_source_enabled(key, enabled):
+    """在 sources.json 里启用/停用书源并立即生效（设置页的启用勾选框用）。"""
+    if key not in BOOK_SOURCES:
+        return False
+    data = _read_user_source_config()
+    item = data.get(key)
+    if not isinstance(item, dict):
+        item = data[key] = {}
+    item["enabled"] = bool(enabled)
+    if not _write_user_source_config(data):
+        return False
+    apply_source_config()
+    return True
+
+
+def configured_source_homes(key):
+    """sources.json（含内置默认）里该书源配置的候选域名，第一项为主域名。"""
+    cfg = load_source_config(write_template=False)
+    item = cfg.get(key)
+    if not isinstance(item, dict):
+        return []
+    return _dedupe_homes(item.get("homes"))
+
+
+def set_source_homes(key, homes):
+    """改写书源候选域名（第一项为主域名，其余为镜像）并立即生效。"""
+    if key not in BOOK_SOURCES:
+        return False
+    clean = _dedupe_homes(homes)
+    if not clean:
+        return False
+    data = _read_user_source_config()
+    item = data.get(key)
+    if not isinstance(item, dict):
+        item = data[key] = {}
+    item["homes"] = clean
+    if not _write_user_source_config(data):
+        return False
+    # 记住的“上次可用主域”如果已经不在新列表里，清掉它，否则 apply 时又选回旧域名
+    try:
+        cached = SETTINGS.value("sources/%s/base" % key, "", type=str)
+        if cached and not any(_same_base(h, cached) for h in clean):
+            SETTINGS.remove("sources/%s/base" % key)
+    except Exception:
+        pass
+    apply_source_config()
+    return True
 
 def _home_swap_fields(src, new_home):
     """切到 new_home 时需要同步改动的字段（只计算，不改对象本身）。
@@ -244,6 +337,7 @@ def apply_source_config(cfg=None):
         name = item.get("name")
         if isinstance(name, str) and name.strip():
             src.name = name.strip()
+        _apply_rate_limits(src, item)
         homes = _dedupe_homes(item.get("homes"))
         if not homes:
             continue
@@ -270,6 +364,24 @@ def apply_source_config(cfg=None):
             if _same_base(primary, chosen):
                 src.mobile = mob
     return cfg
+
+def _merge_rate_limits(merged, item):
+    """把 sources.json 里可选的限速字段（concurrency / request_interval）并进配置。"""
+    conc = item.get("concurrency")
+    if isinstance(conc, (int, float)) and not isinstance(conc, bool):
+        merged["concurrency"] = max(1, min(8, int(conc)))
+    interval = item.get("request_interval")
+    if isinstance(interval, (int, float)) and not isinstance(interval, bool):
+        merged["request_interval"] = max(0.0, min(10.0, float(interval)))
+
+
+def _apply_rate_limits(src, item):
+    """把限速字段写到书源实例上：concurrency 为并发章节数，request_interval 为请求间隔下限。"""
+    if "concurrency" in item:
+        src.concurrency = int(item["concurrency"])
+    if "request_interval" in item:
+        src.request_interval = float(item["request_interval"]) or None
+
 
 def _postprocess_toc(src, result):
     """目录返回后统一做完整性自检（章数、缺标题、跳号、重复地址）。"""

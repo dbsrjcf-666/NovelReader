@@ -7,10 +7,11 @@ import urllib.parse
 import urllib.request
 from PySide6.QtCore import QEvent, QUrl, Qt, Signal
 from PySide6.QtGui import QDesktopServices, QFont
-from PySide6.QtWidgets import QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFontComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QMessageBox, QPushButton, QRadioButton, QSizePolicy, QSlider, QSpinBox, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFontComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QMessageBox, QPushButton, QRadioButton, QSizePolicy, QSlider, QSpinBox, QVBoxLayout, QWidget
 from ..config import DEFAULTS, ENCODING_CHOICES, MIN_H, MIN_W
-from ..sources import BOOK_SOURCES, enabled_sources, get_source, save_source_config_template
+from ..sources import BOOK_SOURCES, configured_source_homes, enabled_sources, get_source, save_source_config_template, set_source_enabled, set_source_homes, source_short_name
 from ..threads import SourceDiagThread, SourceProbeAllThread, _orphan_qthread, load_source_health, save_source_health_item, summarize_diag
+from .source_dialogs import SourceHomesDialog
 from .widgets import _ClickLabel
 from ..utils import default_font_family
 
@@ -86,6 +87,7 @@ class SettingsPage(QWidget):
         self._source_health_labels = {}
         self._source_name_labels = {}
         self._source_url_labels = {}
+        self._source_enable_checks = {}
         for i, (key, source) in enumerate(BOOK_SOURCES.items()):
             row = QWidget()
             row_lay = QHBoxLayout(row)
@@ -107,11 +109,21 @@ class SettingsPage(QWidget):
             text_box.addWidget(name_label)
             text_box.addWidget(url_label)
 
+            enable_check = QCheckBox("启用")
+            enable_check.setObjectName("SourceEnable")
+            enable_check.setToolTip(
+                "勾上才参与聚合搜索/批量检测；取消勾选等于在 sources.json 里写 "
+                "enabled: false（立即生效，不用重启）")
+            enable_check.setChecked(bool(getattr(source, "enabled", True)))
+            enable_check.toggled.connect(
+                lambda checked, k=key: self._on_source_enable_toggled(k, checked))
+
             health = QLabel("")
             health.setObjectName("SourceHealth")
             health.setToolTip("还没检测过；点下方“检测全部书源”")
             row_lay.addWidget(radio, 0, Qt.AlignTop)
             row_lay.addLayout(text_box, 1)
+            row_lay.addWidget(enable_check, 0, Qt.AlignTop)
             row_lay.addWidget(health, 0, Qt.AlignTop)
             sg_lay.addWidget(row)
             self._source_radios[key] = radio
@@ -119,6 +131,7 @@ class SettingsPage(QWidget):
             self._source_health_labels[key] = health
             self._source_name_labels[key] = name_label
             self._source_url_labels[key] = url_label
+            self._source_enable_checks[key] = enable_check
             self._source_btn_group.addButton(radio, i)
 
         self._source_note = QLabel("")
@@ -138,12 +151,17 @@ class SettingsPage(QWidget):
             "逐个试搜一次，结果会记在左侧状态列里：✔ 搜到结果可用；⚠ 仅能连通（没搜到结果，"
             "没验证目录/正文）；✘ 不可用")
         self.test_all_btn.clicked.connect(self.test_all_sources)
+        self.source_home_btn = QPushButton("编辑域名…")
+        self.source_home_btn.setToolTip(
+            "给当前选中的书源增删候选域名、调整主域名/镜像顺序（保存后立即生效）")
+        self.source_home_btn.clicked.connect(self.edit_source_homes)
         self.source_cfg_btn = QPushButton("书源配置")
         self.source_cfg_btn.setToolTip(
-            "打开 sources.json：可修改域名、添加镜像域名、停用书源（保存后重启生效）")
+            "打开 sources.json：可手动改域名、限速（concurrency / request_interval）等")
         self.source_cfg_btn.clicked.connect(self.open_source_config)
         test_row.addWidget(self.test_btn)
         test_row.addWidget(self.test_all_btn)
+        test_row.addWidget(self.source_home_btn)
         test_row.addWidget(self.source_cfg_btn)
         sg_lay.addLayout(test_row)
         self.test_label = QLabel("")
@@ -336,6 +354,47 @@ class SettingsPage(QWidget):
         self.test_label.setText("")
         if not self._loading:
             self.changed.emit()
+
+    def _on_source_enable_toggled(self, key, checked):
+        """勾选框直接写 sources.json 并立即生效（停用的书源不参与聚合搜索/检测）。"""
+        if self._loading:
+            return
+        ok = set_source_enabled(key, bool(checked))
+        check = self._source_enable_checks.get(key)
+        if not ok:
+            if check is not None:
+                check.blockSignals(True)
+                check.setChecked(not checked)
+                check.blockSignals(False)
+            self.test_label.setStyleSheet("color:#e5534b;")
+            self.test_label.setText("保存书源启停失败：sources.json 写不进去")
+            return
+        self.test_label.setStyleSheet("")
+        self.test_label.setText("%s 已%s（立即生效）"
+                                % (source_short_name(get_source(key)),
+                                   "启用" if checked else "停用"))
+        self.refresh_source_health()
+        self._apply_source_row_compact()
+
+    def edit_source_homes(self):
+        """弹窗改当前书源的候选域名（主域名 + 镜像），保存后立即生效。"""
+        key = self.current_source_key()
+        src = get_source(key)
+        homes = configured_source_homes(key) or [getattr(src, "home", "")]
+        dlg = SourceHomesDialog(source_short_name(src), homes, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        if not set_source_homes(key, dlg.homes()):
+            QMessageBox.warning(self, "编辑域名",
+                                "保存书源域名失败，请检查 sources.json 是否可写。")
+            return
+        self._apply_source_row_compact()
+        self.refresh_source_health()
+        self._source_note.setText(getattr(src, "note", ""))
+        self.test_label.setStyleSheet("")
+        self.test_label.setText("%s 的域名已更新，立即生效：%s"
+                                % (source_short_name(src),
+                                   "、".join(configured_source_homes(key))))
 
     def test_source(self):
         if self._probe is not None and self._probe.isRunning():
@@ -600,10 +659,11 @@ class SettingsPage(QWidget):
         # 书源操作按钮在窄侧栏里换成短文字并允许收缩，避免撑出横向滚动条
         self.test_btn.setText("测当前" if narrow else "测试当前书源")
         self.test_all_btn.setText("测全部" if narrow else "检测全部书源")
+        self.source_home_btn.setText("域名" if narrow else "编辑域名…")
         self.source_cfg_btn.setText("配置" if narrow else "书源配置")
         self.about_btn.setText("关于" if narrow else "关于 / 版本")
-        for btn in (self.test_btn, self.test_all_btn, self.source_cfg_btn,
-                    self.reset_btn, self.update_btn, self.about_btn):
+        for btn in (self.test_btn, self.test_all_btn, self.source_home_btn,
+                    self.source_cfg_btn, self.reset_btn, self.update_btn, self.about_btn):
             if narrow:
                 btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
                 btn.setMinimumWidth(52)

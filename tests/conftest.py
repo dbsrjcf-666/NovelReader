@@ -66,7 +66,8 @@ def nr():
                              models, net, paths, settings, themes, threads, toc_cache, utils)
     from novelreader import sources
     from novelreader.ui import (detail_page, main_window, net_search,
-                                settings_page, shelf_page, side_panel, widgets)
+                                settings_page, shelf_page, side_panel,
+                                source_dialogs, widgets)
 
     # 设置文件放临时目录（保持 SETTINGS 单例对象本身不变，只换文件）
     settings.SETTINGS.set_path(os.path.join(tmp, "settings.json"))
@@ -74,7 +75,7 @@ def nr():
 
     facade = _Facade([
         app, main_window, net_search, settings_page, shelf_page, side_panel,
-        detail_page, widgets, threads, book, config, themes, utils, sources,
+        detail_page, source_dialogs, widgets, threads, book, config, themes, utils, sources,
         net, settings, paths, logs, models, htmlutil, toc_cache, book_update,
         book_delete, novelreader,
     ])
