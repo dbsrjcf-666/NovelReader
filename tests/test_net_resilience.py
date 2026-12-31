@@ -202,6 +202,127 @@ def test_access_denied_marked_with_status(nr, monkeypatch):
     assert net_mod.host_pause_status("rate.test") == 429
 
 
+# ---------------- POST 与 GET 共用同一条请求管线 ----------------
+
+def test_post_429_waits_retry_after_then_retries(nr, monkeypatch):
+    """POST 书源被限流时也要按 Retry-After 等一等再重试（以前直接算失败）。"""
+    session = _Session([
+        _Resp(429, {"Retry-After": "2"}, b"", "Too Many Requests"),
+        _Resp(200, {}, b"<html>ok</html>", "OK"),
+    ])
+    monkeypatch.setattr(net_mod, "_http_session", lambda: session)
+    monkeypatch.setattr(net_mod.time, "sleep", lambda *_: None)
+    seen = []
+    prev = net_mod.set_wait_callback(seen.append)
+    try:
+        text = net_mod.http_post_text("https://post429.test/search", {"k": "v"})
+    finally:
+        net_mod.set_wait_callback(prev)
+    assert text == "<html>ok</html>"
+    assert session.calls == 2
+    assert any("限流" in m for m in seen)
+    assert net_mod.host_pause_status("post429.test") == 429
+
+
+def test_post_403_flips_address_family_and_retries(nr, monkeypatch):
+    session = _Session([
+        _Resp(403, {}, b"", "Forbidden"),
+        _Resp(200, {}, b"<html>ok</html>", "OK"),
+    ])
+    monkeypatch.setattr(net_mod, "_http_session", lambda: session)
+    text = net_mod.http_post_text("https://postflip.test/search", {"k": "v"})
+    assert text == "<html>ok</html>"
+    assert session.calls == 2
+    assert net_mod.host_family("postflip.test") == socket.AF_INET6
+    assert net_mod.host_paused_for("postflip.test") == 0
+
+
+def test_post_503_retries_then_succeeds(nr, monkeypatch):
+    session = _Session([
+        _Resp(503, {"Retry-After": "0"}, b"", "Service Unavailable"),
+        _Resp(200, {}, b"<html>ok</html>", "OK"),
+    ])
+    monkeypatch.setattr(net_mod, "_http_session", lambda: session)
+    monkeypatch.setattr(net_mod.time, "sleep", lambda *_: None)
+    text = net_mod.http_post_text("https://post503.test/search", {"k": "v"})
+    assert text == "<html>ok</html>"
+    assert session.calls == 2
+
+
+def test_post_404_is_not_retried(nr, monkeypatch):
+    session = _Session([_Resp(404, {}, b"", "Not Found")])
+    monkeypatch.setattr(net_mod, "_http_session", lambda: session)
+    with pytest.raises(net_mod.HTTPStatusError) as ei:
+        net_mod.http_post_text("https://post404.test/search", {"k": "v"})
+    assert ei.value.status == 404
+    assert session.calls == 1  # 404 不重试
+
+
+def test_post_failure_keeps_its_own_error_prefix(nr, monkeypatch):
+    """重试耗尽后的 SourceError 仍用“搜索请求失败”前缀，便于和 GET 的错误区分。"""
+    calls = []
+
+    def boom(*a, **k):
+        calls.append(a)
+        raise ConnectionError("connection reset")
+
+    monkeypatch.setattr(net_mod, "_fetch_bytes_requests", boom)
+    monkeypatch.setattr(net_mod, "_fetch_bytes_urllib", boom)
+    monkeypatch.setattr(net_mod.time, "sleep", lambda *_: None)
+    with pytest.raises(net_mod.SourceError) as ei:
+        net_mod.http_post_text("https://postdown.test/search", {"k": "v"}, retries=1)
+    assert str(ei.value).startswith("搜索请求失败：postdown.test")
+    assert len(calls) >= 3  # 首次 + 重试（requests 失败后还会走 urllib 兜底）
+
+
+# ---------------- 排队等间隔之后要再检查一次冷却 ----------------
+
+def test_cooldown_recheck_after_throttle_wait(nr, monkeypatch):
+    """等请求间隔时别的线程刚把域名打进冷却：这一发请求不能再发出去。"""
+    net_mod._host_paused_until.clear()
+
+    def _throttle_then_race(host, min_interval=None):
+        net_mod.mark_host_rate_limited(host, 60, status=403)
+
+    monkeypatch.setattr(net_mod, "_throttle", _throttle_then_race)
+    calls = []
+    monkeypatch.setattr(net_mod, "_fetch_bytes_requests",
+                        lambda *a, **k: calls.append(a) or b"<html>ok</html>")
+    with pytest.raises(net_mod.HTTPStatusError) as ei:
+        net_mod.http_get("https://race.test/x", use_cache=False, retries=2)
+    assert ei.value.status == 403
+    assert "冷却中" in str(ei.value)
+    assert calls == []  # 一发都没发
+
+
+def test_cooldown_recheck_also_applies_to_post(nr, monkeypatch):
+    net_mod._host_paused_until.clear()
+
+    def _throttle_then_race(host, min_interval=None):
+        net_mod.mark_host_rate_limited(host, 60, status=403)
+
+    monkeypatch.setattr(net_mod, "_throttle", _throttle_then_race)
+    calls = []
+    monkeypatch.setattr(net_mod, "_fetch_bytes_requests",
+                        lambda *a, **k: calls.append(a) or b"<html>ok</html>")
+    with pytest.raises(net_mod.HTTPStatusError):
+        net_mod.http_post_text("https://racepost.test/search", {"k": "v"})
+    assert calls == []
+
+
+def test_own_429_wait_is_not_mistaken_for_other_threads_cooldown(nr, monkeypatch):
+    """自己等过的 429 冷却不该在重试时被当成“别人刚打的冷却”而提前放弃。"""
+    session = _Session([
+        _Resp(429, {"Retry-After": "1"}, b"", "Too Many Requests"),
+        _Resp(200, {}, b"<html>ok</html>", "OK"),
+    ])
+    monkeypatch.setattr(net_mod, "_http_session", lambda: session)
+    monkeypatch.setattr(net_mod.time, "sleep", lambda *_: None)  # 时间不前进
+    text = net_mod.http_get("https://selfwait.test/a", use_cache=False, retries=1)
+    assert text == "<html>ok</html>"
+    assert session.calls == 2
+
+
 # ---------------- 下载线程：403 快速失败 ----------------
 
 class _DeniedSource:

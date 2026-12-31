@@ -305,6 +305,138 @@ def test_mirror_fallback_failure_leaves_no_global_trace(nr, clean_settings):
     assert nr.SETTINGS.value("sources/always_fail2/base", "", type=str) == ""
 
 
+# ---------------- 镜像健康管理：失败记忆 / 跳过 / 短超时 / 错误汇总 ----------------
+
+def test_mirror_failures_are_remembered_and_tried_last(nr, clean_settings):
+    calls = []
+
+    class FlakyMirror(nr.BookSource):
+        key = "mirror_mem"
+        name = "镜像记忆（内置）"
+        home = "https://mem-a.test"
+
+        def search(self, keyword, page=1):
+            calls.append(self.home)
+            if "mem-a" in self.home or "mem-b" in self.home:
+                raise nr.SourceError("失败：%s" % self.home)
+            return nr.SearchPage([], 1, 1)
+
+    src = FlakyMirror()
+    src.mirror_homes = ("https://mem-b.test", "https://mem-c.test")
+    nr._install_mirror_fallback(src)
+
+    # 第一次：a 失败 → b 失败（记住）→ c 成功并提交为全局主域
+    src.search("x")
+    assert calls == ["https://mem-a.test", "https://mem-b.test", "https://mem-c.test"]
+    assert nr.mirror_failure_count(src, "https://mem-b.test") == 1
+    assert nr.mirror_failure_count(src, "https://mem-c.test") == 0  # 成功要清掉记录
+    assert src.home == "https://mem-c.test"
+
+    # 把主域改回 a 再搜一次：刚失败过的 b 要跳过，直接试 c
+    calls.clear()
+    nr.set_source_home(src, "https://mem-a.test")
+    src.mirror_homes = ("https://mem-b.test", "https://mem-c.test")
+    src.search("x")
+    assert calls == ["https://mem-a.test", "https://mem-c.test"]
+
+    # 候选全都在“刚失败”名单里时仍然照试（不然永远恢复不了）
+    calls.clear()
+    nr.set_source_home(src, "https://mem-a.test")
+    src.mirror_homes = ("https://mem-b.test", "https://mem-c.test")
+    nr.note_mirror_failure(src, "https://mem-b.test")
+    nr.note_mirror_failure(src, "https://mem-c.test")
+    src.search("x")
+    assert calls == ["https://mem-a.test", "https://mem-b.test", "https://mem-c.test"]
+    assert src.home == "https://mem-c.test"
+
+
+def test_mirror_attempt_uses_short_probe_timeout(nr, clean_settings):
+    seen = []
+
+    class TimeoutSource(nr.BookSource):
+        key = "mirror_timeout"
+        name = "镜像超时（内置）"
+        home = "https://slow-a.test"
+
+        def search(self, keyword, page=1):
+            if "slow-a" in self.home:
+                raise nr.SourceError("连不上")
+            seen.append(self.timeout)
+            return nr.SearchPage([], 1, 1)
+
+    src = TimeoutSource()
+    src.mirror_homes = ("https://slow-b.test",)
+    nr._install_mirror_fallback(src)
+    src.search("x")
+    assert seen == [nr.MIRROR_PROBE_TIMEOUT]
+    assert src.timeout is None  # 覆盖只在这次镜像请求内有效，不污染全局
+
+    # 书源自己设了更短的超时就用它
+    seen.clear()
+    src.timeout = 4.0
+    nr.set_source_home(src, "https://slow-a.test")
+    src.mirror_homes = ("https://slow-c.test",)
+    src.search("x")
+    assert seen == [4.0]
+    assert src.timeout == 4.0
+
+
+def test_mirror_all_failed_summary_lists_every_domain(nr, clean_settings):
+    class AlwaysFail(nr.BookSource):
+        key = "mirror_summary"
+        name = "汇总（内置）"
+        home = "https://sum-a.test"
+
+        def search(self, keyword, page=1):
+            raise nr.SourceError("连不上 %s" % nr._base_host(self.home))
+
+    src = AlwaysFail()
+    src.mirror_homes = ("https://sum-b.test", "https://sum-c.test")
+    nr._install_mirror_fallback(src)
+    with pytest.raises(nr.SourceError) as ei:
+        src.search("x")
+    msg = str(ei.value)
+    assert "所有域名都失败" in msg
+    assert "sum-a.test" in msg and "sum-b.test" in msg and "sum-c.test" in msg
+    assert src.home == "https://sum-a.test"  # 全局主域不动
+    assert nr.mirror_failure_count(src, "https://sum-a.test") == 1
+    assert nr.mirror_failure_count(src, "https://sum-b.test") == 1
+
+
+def test_mirror_all_failed_keeps_403_semantics(nr, clean_settings):
+    """全部失败时如果最后一个是 403，仍然抛 HTTPStatusError（上层靠它快速停下载）。"""
+
+    class Denied(nr.BookSource):
+        key = "mirror_403"
+        name = "403 镜像（内置）"
+        home = "https://d-a.test"
+
+        def search(self, keyword, page=1):
+            raise nr.HTTPStatusError(403, "Forbidden", 0, self.home)
+
+    src = Denied()
+    src.mirror_homes = ("https://d-b.test",)
+    nr._install_mirror_fallback(src)
+    with pytest.raises(nr.HTTPStatusError) as ei:
+        src.search("x")
+    assert ei.value.status == 403
+    assert nr.is_access_denied(ei.value)
+    assert "d-b.test" in getattr(ei.value, "mirror_errors", "")
+
+
+def test_reset_mirror_health_clears_records(nr, clean_settings):
+    class Src(nr.BookSource):
+        key = "mirror_reset"
+        name = "清空（内置）"
+        home = "https://r-a.test"
+
+    src = Src()
+    nr.note_mirror_failure(src, "https://r-b.test")
+    assert nr.mirror_recently_failed(src, "https://r-b.test") is True
+    nr.reset_mirror_health()
+    assert nr.mirror_recently_failed(src, "https://r-b.test") is False
+
+
 # ---------------- 聚合搜索 ----------------
 
 def test_search_all_thread_reports_each_source(nr, app, clean_settings, fake_sources):

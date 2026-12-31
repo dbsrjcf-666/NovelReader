@@ -4,11 +4,13 @@ import json
 import os
 import re
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from ..logs import log_note
 from ..models import source_home_override
+from ..net import HTTPStatusError, SourceError
 from ..paths import _app_data_dir
 from ..settings import SETTINGS
 from .alicesw import AliceswSource
@@ -468,6 +470,73 @@ def _postprocess_toc(src, result):
                     summarize_report(report)))
     return result
 
+MIRROR_FAIL_TTL = 180.0     # 镜像连续失败后多久内不再优先尝试（秒）
+MIRROR_PROBE_TIMEOUT = 8.0  # 试镜像时的单次超时上限（秒）：死域名别拖满 20~25 秒
+
+_mirror_health_lock = threading.Lock()
+_mirror_failures = {}  # (书源 key, 域名) -> {"time": 上次失败时间戳, "fails": 连续失败次数}
+
+
+def _mirror_fail_key(src, home):
+    return (str(getattr(src, "key", "") or ""), _base_host(home))
+
+
+def mirror_recently_failed(src, home, ttl=MIRROR_FAIL_TTL):
+    """这个镜像是不是刚失败过（TTL 内不再优先尝试，避免每次都等它超时）。"""
+    with _mirror_health_lock:
+        item = _mirror_failures.get(_mirror_fail_key(src, home))
+    if not isinstance(item, dict):
+        return False
+    return (time.time() - float(item.get("time", 0) or 0)) < ttl
+
+
+def note_mirror_failure(src, home):
+    """记一次镜像失败：时间戳 + 连续失败次数。"""
+    key = _mirror_fail_key(src, home)
+    with _mirror_health_lock:
+        item = _mirror_failures.get(key) or {}
+        fails = int(item.get("fails", 0) or 0) + 1
+        _mirror_failures[key] = {"time": time.time(), "fails": fails}
+    return fails
+
+
+def note_mirror_success(src, home):
+    """镜像成功：清掉它的失败记录。"""
+    with _mirror_health_lock:
+        _mirror_failures.pop(_mirror_fail_key(src, home), None)
+
+
+def mirror_failure_count(src, home):
+    with _mirror_health_lock:
+        item = _mirror_failures.get(_mirror_fail_key(src, home)) or {}
+    return int(item.get("fails", 0) or 0)
+
+
+def reset_mirror_health():
+    """清空镜像失败记录（测试或用户手动「重新加载配置」时用）。"""
+    with _mirror_health_lock:
+        _mirror_failures.clear()
+
+
+def _mirror_timeout(src):
+    """试镜像用的超时：不超过 MIRROR_PROBE_TIMEOUT，书源自带的更短就用自带的。"""
+    raw = getattr(src, "timeout", None)
+    try:
+        value = float(raw) if raw else MIRROR_PROBE_TIMEOUT
+    except Exception:
+        value = MIRROR_PROBE_TIMEOUT
+    return max(3.0, min(value, MIRROR_PROBE_TIMEOUT))
+
+
+def _mirror_failure_summary(errors):
+    """把所有尝试过的域名错误汇成一句话（“主域名 a：…；镜像 b：…”）。"""
+    parts = []
+    for home, err in errors:
+        host = _base_host(home) or str(home)
+        parts.append("%s：%s" % (host, str(err)[:90]))
+    return "；".join(parts)
+
+
 def _install_mirror_fallback(src):
     """给书源方法套一层“主域名失败自动换镜像域名重试”的逻辑。
 
@@ -475,6 +544,10 @@ def _install_mirror_fallback(src):
     referer / mobile，不碰共享的书源单例；只有请求确实成功后才在书源锁里提交全局
     主域名与 sources/<key>/base。这样聚合搜索、后台下载同时用同一个书源时，别的线程
     不会读到“还没验证成功”的镜像域名，失败的尝试也不会留下任何全局痕迹。
+
+    镜像的健康状态（最近失败时间 / 连续失败次数）记在 _mirror_failures 里：刚失败过
+    的镜像短时间内排到最后（没有别的候选时才再试），试镜像时把单次超时压到 8 秒，
+    全部失败时把各域名的错误汇总起来一起报。
     """
     if getattr(src, "_mirror_fallback", False) or getattr(src, "mirror_self_managed", False):
         return src
@@ -504,18 +577,28 @@ def _install_mirror_fallback(src):
                     alts = [h for h in homes if not _same_base(h, home_before)]
                     if not alts:
                         raise
-                    log_note("书源 %s.%s 失败（%s），尝试镜像：%s"
+                    note_mirror_failure(src, home_before)
+                    fresh = [h for h in alts if not mirror_recently_failed(src, h)]
+                    stale = [h for h in alts if h not in fresh]
+                    # 刚失败过的镜像排到最后；全部都在冷却里时还是照试（不然没法恢复）
+                    ordered = fresh + stale if fresh else stale
+                    log_note("书源 %s.%s 失败（%s），尝试镜像：%s（跳过刚失败：%s）"
                              % (src.key, method_name, str(e)[:80],
-                                "、".join(alts)))
+                                "、".join(ordered), "、".join(stale) or "无"))
+                    errors = [(home_before, e)]
                     last = e
-                    for alt in alts:
+                    for alt in ordered:
                         fields = _home_swap_fields(src, alt)
+                        fields.setdefault("timeout", _mirror_timeout(src))
                         try:
                             with source_home_override(src, fields):
                                 result = orig(*args, **kwargs)
                         except Exception as e2:
                             last = e2
+                            note_mirror_failure(src, alt)
+                            errors.append((alt, e2))
                             continue
+                        note_mirror_success(src, alt)
                         # 镜像请求已确认成功，才提交全局主域名（锁内一次性改完）
                         _set_home_locked(
                             src, alt,
@@ -527,6 +610,19 @@ def _install_mirror_fallback(src):
                         log_note("书源 %s 已切换到可用镜像：%s" % (src.key, alt))
                         return finish(result)
                     # 全部镜像都失败：全局主域名压根没被改过，不需要回滚
+                    summary = _mirror_failure_summary(errors)
+                    if len(errors) > 1:
+                        log_note("书源 %s.%s 所有域名都失败：%s"
+                                 % (src.key, method_name, summary))
+                    if isinstance(last, HTTPStatusError):
+                        # 保留 403/429 语义（上层靠它判断“整站拒绝/限流”），错误汇总挂在属性上
+                        try:
+                            last.mirror_errors = summary
+                        except Exception:
+                            pass
+                        raise last
+                    if len(errors) > 1:
+                        raise SourceError("所有域名都失败（%s）" % summary) from last
                     raise last
             return wrapped
 

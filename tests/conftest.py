@@ -109,6 +109,14 @@ def clean_toc_cache(nr):
     clear()
 
 
+@pytest.fixture(autouse=True)
+def clean_mirror_health(nr):
+    """镜像失败记录是模块级状态：每个用例前后清空，避免影响别的用例的镜像选择。"""
+    nr.reset_mirror_health()
+    yield
+    nr.reset_mirror_health()
+
+
 def pump(app, ms=0):
     """跑一会儿事件循环（不退出应用）。"""
     end = time.time() + ms / 1000.0

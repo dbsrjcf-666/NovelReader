@@ -275,6 +275,11 @@ def host_pause_status(host):
     with _net_lock:
         return int(_host_pause_status.get(host, 429) or 429)
 
+def pending_pause_until(host):
+    """该域名冷却的截止时间戳（time.time() 口径；0 表示没在冷却）。"""
+    with _net_lock:
+        return float(_host_paused_until.get(host, 0.0))
+
 def _paused_error(url):
     """域名还在冷却里就直接给出错误：所有书源统一遵守冷却，别继续打被封的域名。"""
     host = urllib.parse.urlparse(url).netloc
@@ -474,26 +479,30 @@ def _ssl_failure_hint(err):
         return "（HTTPS 证书校验失败；如确认站点可信，可在 设置 → 忽略 HTTPS 证书错误 中开启）"
     return ""
 
-def http_get(url, source=None, encoding=None, use_cache=True, ttl=CACHE_TTL,
-             retries=None, timeout=None):
-    """抓取页面并解码为文本。失败抛 SourceError（含原因，便于界面提示）。"""
-    if use_cache:
-        cached = _cache_get(url, ttl)
-        if cached is not None:
-            return cached
+def _fetch_text(url, source=None, encoding=None, method="GET", data=None,
+                headers=None, use_cache=True, ttl=CACHE_TTL, retries=None,
+                timeout=None, error_prefix="请求失败"):
+    """GET / POST 共用的抓取管线。
+
+    统一处理：域名冷却（含排队等间隔之后的二次检查）、自适应限速、429 按 Retry-After
+    等待重试、5xx 退避重试、403/451 换地址族重试、以及错误分类。失败抛 SourceError。
+    """
     paused_err = _paused_error(url)
     if paused_err is not None:
         raise paused_err
 
     # 注意：部分站点（如天空书屋的 CDN）遇到 Accept-Language 会直接 503，
     # 所以这里只保留最小必要请求头，Referer 由各书源按需提供。
-    headers = {"User-Agent": HTTP_UA}
+    req_headers = {"User-Agent": HTTP_UA}
     referer = getattr(source, "referer", None) if source is not None else None
     if referer:
-        headers["Referer"] = referer
+        req_headers["Referer"] = referer
     extra = getattr(source, "extra_headers", None) if source is not None else None
     if extra:
-        headers.update(extra)
+        req_headers.update(extra)
+    if headers:
+        req_headers.update(headers)
+
     last_err = None
     total_tries = (FETCH_RETRIES if retries is None else retries) + 1
     wait_timeout = (timeout
@@ -503,19 +512,27 @@ def http_get(url, source=None, encoding=None, use_cache=True, ttl=CACHE_TTL,
     host = urllib.parse.urlparse(url).netloc
     attempt = 0
     family_flipped = False  # 是否已换过地址族（IPv4 ↔ IPv6）重试，只换一次
+    own_pause_until = 0.0   # 我们自己等过的 429 冷却截止时间（不算“别人刚把域名打进冷却”）
     while attempt < total_tries:
+        _throttle(host, min_interval=min_interval)
+        # 排队等请求间隔期间，别的线程可能刚把这个域名打进冷却（403/429）：
+        # 这时候再发请求只会加深封禁，直接按冷却报错。
+        paused_err = _paused_error(url)
+        if paused_err is not None and pending_pause_until(host) > own_pause_until:
+            raise paused_err
         try:
-            _throttle(host, min_interval=min_interval)
             raw = None
             if _requests is not None:
                 try:
-                    raw = _fetch_bytes_requests(url, headers, wait_timeout)
+                    raw = _fetch_bytes_requests(url, req_headers, wait_timeout,
+                                                method=method, data=data)
                 except HTTPStatusError:
                     raise  # 已经拿到站点的有效 HTTP 响应，换 urllib 再请求一次没有意义
                 except Exception:
                     raw = None  # 兼容个别拒绝 requests 默认头的站点，退回 urllib
             if raw is None:
-                raw = _fetch_bytes_urllib(url, headers, wait_timeout)
+                raw = _fetch_bytes_urllib(url, req_headers, wait_timeout,
+                                          method=method, data=data)
             enc = encoding or (getattr(source, "encoding", None) if source else None) \
                   or _detect_encoding(raw)
             text = raw.decode(enc, errors="ignore")
@@ -530,6 +547,7 @@ def http_get(url, source=None, encoding=None, use_cache=True, ttl=CACHE_TTL,
             _note_host_result(host, False)
             # Retry-After 很长（例如 300 秒）时自己等没意义：直接抛给上层换镜像/暂停
             if attempt < total_tries - 1 and e.retry_after <= RATE_LIMIT_AUTO_WAIT:
+                own_pause_until = pending_pause_until(host)
                 wait = min(RATE_LIMIT_AUTO_WAIT,
                            max(e.retry_after, 1.0 + attempt * 1.5))
                 notify_wait("站点限流（HTTP 429），约 %d 秒后重试…" % _ceil_secs(wait))
@@ -573,8 +591,19 @@ def http_get(url, source=None, encoding=None, use_cache=True, ttl=CACHE_TTL,
                 attempt += 1
                 continue
             attempt += 1
-    raise SourceError("请求失败：%s（%s）%s" % (
-        host, last_err, _ssl_failure_hint(last_err)))
+    raise SourceError("%s：%s（%s）%s" % (
+        error_prefix, host, last_err, _ssl_failure_hint(last_err)))
+
+
+def http_get(url, source=None, encoding=None, use_cache=True, ttl=CACHE_TTL,
+             retries=None, timeout=None):
+    """抓取页面并解码为文本。失败抛 SourceError（含原因，便于界面提示）。"""
+    if use_cache:
+        cached = _cache_get(url, ttl)
+        if cached is not None:
+            return cached
+    return _fetch_text(url, source=source, encoding=encoding, use_cache=use_cache,
+                       ttl=ttl, retries=retries, timeout=timeout)
 
 
 def _looks_connection_error(err):
@@ -646,55 +675,16 @@ def check_for_update(timeout=8):
     }
 
 def http_post_text(url, form, source=None, encoding=None, timeout=None,
-                   form_encoding="utf-8"):
+                   form_encoding="utf-8", retries=None):
     """POST 表单并解码为文本；供只接受 POST 搜索的书源使用。
 
     form_encoding 用于表单值本身的字符集（GBK 站点必须用 gbk 编码表单，
     否则服务端按 GBK 解码会得到乱码关键词）；encoding 仍只负责响应解码。
+    请求管线与 http_get 共用（限速、冷却、429 等待、5xx 重试、403 换地址族）。
     """
-    headers = {"User-Agent": HTTP_UA,
-               "Content-Type": "application/x-www-form-urlencoded"}
-    referer = getattr(source, "referer", None) if source is not None else None
-    if referer:
-        headers["Referer"] = referer
-    extra = getattr(source, "extra_headers", None) if source is not None else None
-    if extra:
-        headers.update(extra)
     body = urllib.parse.urlencode(
         form, encoding=form_encoding, errors="ignore").encode("ascii")
-    wait_timeout = timeout or getattr(source, "timeout", None) or FETCH_TIMEOUT
-    host = urllib.parse.urlparse(url).netloc
-    paused_err = _paused_error(url)
-    if paused_err is not None:
-        raise paused_err
-    last_err = None
-    for attempt in range(3):
-        try:
-            _throttle(host)
-            raw = None
-            if _requests is not None:
-                try:
-                    raw = _fetch_bytes_requests(
-                        url, headers, wait_timeout, method="POST", data=body)
-                except Exception:
-                    raw = None
-            if raw is None:
-                raw = _fetch_bytes_urllib(
-                    url, headers, wait_timeout, method="POST", data=body)
-            enc = encoding or (getattr(source, "encoding", None) if source else None) \
-                  or _detect_encoding(raw)
-            _note_host_result(host, True)
-            text = raw.decode(enc, errors="ignore")
-            _record_capture(url, text)
-            return text
-        except Exception as e:
-            last_err = e
-            _note_host_result(host, False)
-            if isinstance(e, RateLimitError):
-                mark_host_rate_limited(host, e.retry_after, status=429)
-            elif is_access_denied(e):
-                mark_host_rate_limited(host, ACCESS_DENIED_PAUSE, status=e.status)
-                break
-            if attempt < 2:
-                time.sleep(1.0 + attempt * 0.8)
-    raise SourceError("搜索请求失败：%s%s" % (last_err, _ssl_failure_hint(last_err)))
+    return _fetch_text(url, source=source, encoding=encoding, method="POST",
+                       data=body, use_cache=False, retries=retries, timeout=timeout,
+                       headers={"Content-Type": "application/x-www-form-urlencoded"},
+                       error_prefix="搜索请求失败")

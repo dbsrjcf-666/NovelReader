@@ -5,7 +5,7 @@ import threading
 # 请求级域名覆盖：只对当前线程、指定书源实例生效（镜像切换时用，不污染共享单例）
 _override_state = threading.local()
 
-_OVERRIDE_FIELDS = ("home", "referer", "mobile", "alt_home")
+_OVERRIDE_FIELDS = ("home", "referer", "mobile", "alt_home", "timeout")
 
 
 class source_home_override:
